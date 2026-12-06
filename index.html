@@ -22,7 +22,7 @@
 
   <script type="module">
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
-    import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
     import {
       getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc,
       collection, query, where, limit, writeBatch, serverTimestamp
@@ -213,8 +213,49 @@
       viewMode: 'all',
       selectedEntry: null, // { teamId, entryId }
       selectedMember: null, // { teamId, memberId }
-      statusMessage: ''
+      statusMessage: '',
+      authError: ''
     };
+
+    function formatAuthErr(err) {
+      const code = err && err.code ? err.code : '';
+      if (window.location.protocol === 'file:') {
+        return 'Para iniciar sesión con Google necesitas abrir la app desde una dirección web https:// (por ejemplo tu GitHub Pages o el enlace compartido), no como archivo local.';
+      }
+      if (code === 'auth/unauthorized-domain') {
+        return 'Este dominio (' + window.location.hostname + ') no está autorizado en Firebase. Entra en Firebase Console → Authentication → Settings → Authorized domains y añádelo.';
+      }
+      if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+        return 'El navegador del móvil bloqueó la ventana de Google. Pulsa "Entrar sin ventana emergente (móvil)" o abre el enlace directamente en Chrome o Safari (no dentro de WhatsApp).';
+      }
+      return (err && err.message) ? err.message : 'No se pudo iniciar sesión.';
+    }
+
+    async function doLogin(forceRedirect = false) {
+      state.authError = '';
+      const inIframe = window.self !== window.top;
+      try {
+        if (forceRedirect && !inIframe) {
+          await signInWithRedirect(auth, provider);
+          return;
+        }
+        await signInWithPopup(auth, provider);
+      } catch (err) {
+        const code = err && err.code ? err.code : '';
+        if (!inIframe && (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment' || code === 'auth/cancelled-popup-request')) {
+          try {
+            await signInWithRedirect(auth, provider);
+            return;
+          } catch (redirErr) {
+            state.authError = formatAuthErr(redirErr);
+            render();
+            return;
+          }
+        }
+        state.authError = formatAuthErr(err);
+        render();
+      }
+    }
 
     function showStatus(msg) {
       state.statusMessage = msg;
@@ -496,11 +537,13 @@
 
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
       }
 
       root.querySelectorAll('[data-entry-id]').forEach(el => {
         el.addEventListener('pointerdown', (e) => {
           if (e.target.closest('[data-del-entry]')) return;
+          if (e.pointerType !== 'mouse' && !e.target.closest('[data-drag-grip]')) return;
           const entryId = el.getAttribute('data-entry-id');
           const teamId = el.getAttribute('data-team-id');
           const entry = state.workspaces[teamId]?.entries.find(x => x.id === entryId);
@@ -512,10 +555,21 @@
             render();
           });
         });
+        el.addEventListener('click', (e) => {
+          if (e.target.closest('[data-del-entry]')) return;
+          e.stopPropagation();
+          const entryId = el.getAttribute('data-entry-id');
+          const teamId = el.getAttribute('data-team-id');
+          const same = state.selectedEntry && state.selectedEntry.entryId === entryId;
+          state.selectedMember = null;
+          state.selectedEntry = same ? null : { teamId, entryId };
+          render();
+        });
       });
 
       root.querySelectorAll('[data-palette-member]').forEach(el => {
         el.addEventListener('pointerdown', (e) => {
+          if (e.pointerType !== 'mouse' && !e.target.closest('[data-drag-grip]')) return;
           const memberId = el.getAttribute('data-palette-member');
           const teamId = el.getAttribute('data-team-id');
           const member = state.workspaces[teamId]?.teamMembers.find(x => x.id === memberId);
@@ -526,6 +580,14 @@
             state.selectedMember = same ? null : { teamId, memberId };
             render();
           });
+        });
+        el.addEventListener('click', () => {
+          const memberId = el.getAttribute('data-palette-member');
+          const teamId = el.getAttribute('data-team-id');
+          const same = state.selectedMember && state.selectedMember.teamId === teamId && state.selectedMember.memberId === memberId;
+          state.selectedEntry = null;
+          state.selectedMember = same ? null : { teamId, memberId };
+          render();
         });
       });
     }
@@ -544,16 +606,21 @@
       }
 
       if (!state.user) {
+        const isStandaloneTop = window.self === window.top;
         root.innerHTML = `
-          <div class="min-h-screen flex items-center justify-center p-6">
-            <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 space-y-5 text-center">
+          <div class="min-h-screen flex items-center justify-center p-4 sm:p-6">
+            <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-4 text-center">
               <h1 class="text-2xl font-bold text-slate-900">TurnosPro</h1>
               <p class="text-sm text-slate-600">Organiza tus equipos, turnos y horarios semanales o mensuales de forma manual e interactiva, e imprime cada cuadrante en A4 horizontal.</p>
+              ${state.authError ? '<div class="text-left text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-3.5 py-2.5">' + esc(state.authError) + '</div>' : ''}
               <button id="btn-login" class="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg">Entrar con Google</button>
+              ${isStandaloneTop ? '<button id="btn-login-redirect" class="w-full py-2 px-4 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg">Entrar sin ventana emergente (móvil)</button>' : ''}
               <button id="btn-cfg" class="text-xs text-slate-500 hover:text-slate-800 underline">Configurar proyecto Firebase</button>
             </div>
           </div>`;
-        document.getElementById('btn-login').onclick = async () => { await signInWithPopup(auth, provider); };
+        document.getElementById('btn-login').onclick = () => doLogin(false);
+        const redirBtn = document.getElementById('btn-login-redirect');
+        if (redirBtn) redirBtn.onclick = () => doLogin(true);
         document.getElementById('btn-cfg').onclick = () => {
           const val = prompt('Pega el JSON de configuración de Firebase:', JSON.stringify(cfg));
           if (val) { localStorage.setItem(STORAGE_KEY, val); location.reload(); }
@@ -672,7 +739,7 @@
                           <input type="text" placeholder="+ Añadir nombre..." class="flex-1 min-w-0 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs" />
                           <button type="submit" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs">+</button>
                         </form>
-                        <div class="flex lg:flex-col gap-1.5 overflow-x-auto lg:max-h-[460px] lg:overflow-y-auto">
+                        <div class="flex flex-wrap lg:flex-nowrap lg:flex-col gap-1.5 lg:max-h-[460px] lg:overflow-y-auto">
                           ${activeMembers.map(m => {
                             const isSel = state.selectedMember?.teamId === team.id && state.selectedMember?.memberId === m.id;
                             return `
@@ -766,13 +833,16 @@
                         <input type="text" placeholder="+ Añadir nombre..." class="flex-1 min-w-0 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs" />
                         <button type="submit" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs">+</button>
                       </form>
-                      <div class="flex lg:flex-col gap-1.5 overflow-x-auto lg:max-h-[440px] lg:overflow-y-auto">
+                      <div class="flex flex-wrap lg:flex-nowrap lg:flex-col gap-1.5 lg:max-h-[440px] lg:overflow-y-auto">
                         ${activeMembers.map(m => {
                           const count = ws.entries.filter(e => e.memberId === m.id).length;
                           const isSel = state.selectedMember?.teamId === team.id && state.selectedMember?.memberId === m.id;
                           return `
-                            <div data-palette-member="${esc(m.id)}" data-team-id="${esc(team.id)}" class="touch-draggable flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs font-medium cursor-grab shrink-0 lg:shrink ${isSel ? 'border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-500/25' : 'border-slate-200 bg-slate-50/70 text-slate-800 hover:bg-white'}">
-                              <span class="truncate">${esc(m.name)}</span>
+                            <div data-palette-member="${esc(m.id)}" data-team-id="${esc(team.id)}" class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs font-medium cursor-pointer lg:cursor-grab shrink-0 lg:shrink select-none ${isSel ? 'border-indigo-600 bg-indigo-50 text-indigo-950 ring-2 ring-indigo-500/25' : 'border-slate-200 bg-slate-50/70 text-slate-800 hover:bg-white'}">
+                              <span class="flex items-center gap-1.5 min-w-0">
+                                <span data-drag-grip="true" class="touch-draggable text-slate-400 px-0.5 select-none">⋮⋮</span>
+                                <span class="truncate">${esc(m.name)}</span>
+                              </span>
                               <span class="font-mono-tabular text-[11px] text-slate-500">${count}/${m.maxWeeklyShifts || 5}</span>
                             </div>
                           `;
@@ -802,8 +872,11 @@
                                   <td data-drop-cell="${esc(team.id)}::${idx}::${esc(s.id)}" class="p-2.5 border-r last:border-r-0 border-slate-200 min-h-[96px] ${isSelTarget ? 'hover:bg-indigo-50/50 cursor-pointer' : ''}">
                                     <div class="flex flex-col gap-1.5 min-h-[76px]">
                                       ${cellEntries.map(e => `
-                                        <div data-team-id="${esc(team.id)}" data-entry-id="${esc(e.id)}" class="touch-draggable flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-grab ${state.selectedEntry?.entryId === e.id ? 'border-indigo-600 bg-indigo-50' : 'border-slate-200 bg-slate-50'}">
-                                          <span class="truncate">${esc(e.memberName)}</span>
+                                        <div data-team-id="${esc(team.id)}" data-entry-id="${esc(e.id)}" class="flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer lg:cursor-grab select-none ${state.selectedEntry?.entryId === e.id ? 'border-indigo-600 bg-indigo-50' : 'border-slate-200 bg-slate-50'}">
+                                          <span class="flex items-center gap-1 min-w-0">
+                                            <span data-drag-grip="true" class="touch-draggable text-slate-400 px-0.5 select-none">⋮⋮</span>
+                                            <span class="truncate">${esc(e.memberName)}</span>
+                                          </span>
                                           <button data-del-team="${esc(team.id)}" data-del-entry="${esc(e.id)}" class="text-slate-400 hover:text-rose-600 px-1">×</button>
                                         </div>
                                       `).join('')}
@@ -877,20 +950,25 @@
       }
 
       root.innerHTML = `
-        <header class="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
+        <header class="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
           <span class="text-lg font-bold font-display text-slate-900 whitespace-nowrap">TurnosPro</span>
-          <nav class="flex items-center gap-6 text-sm font-medium">
+          <nav class="hidden md:flex items-center gap-6 text-sm font-medium">
             ${['cuadrante','equipo','turnos','historial'].map(t => `
               <button data-tab="${t}" class="capitalize whitespace-nowrap ${state.tab === t ? 'text-indigo-600 underline underline-offset-8' : 'text-slate-600 hover:text-slate-900'}">${t}</button>
             `).join('')}
           </nav>
-          <div class="flex items-center gap-3 shrink-0 text-xs">
+          <div class="flex items-center gap-2 sm:gap-3 shrink-0 text-xs">
             <span class="hidden sm:inline text-slate-500 truncate max-w-[180px]">${esc(state.user.email || '')}</span>
-            <button id="btn-switch" class="px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Cambiar cuenta</button>
-            <button id="btn-logout" class="px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Salir</button>
+            <button id="btn-switch" class="px-2.5 sm:px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Cuenta</button>
+            <button id="btn-logout" class="px-2.5 sm:px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Salir</button>
           </div>
         </header>
-        <main class="max-w-7xl mx-auto p-6">${mainHtml}</main>`;
+        <nav class="md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-2 overflow-x-auto text-xs font-medium">
+          ${['cuadrante','equipo','turnos','historial'].map(t => `
+            <button data-tab="${t}" class="capitalize px-3 py-1.5 rounded-md whitespace-nowrap ${state.tab === t ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'}">${t}</button>
+          `).join('')}
+        </nav>
+        <main class="max-w-7xl mx-auto p-3 sm:p-6">${state.authError ? '<div class="mb-4 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-800">' + esc(state.authError) + '</div>' : ''}${mainHtml}</main>`;
 
       root.querySelectorAll('[data-tab]').forEach(btn => {
         btn.onclick = () => { state.tab = btn.getAttribute('data-tab'); render(); };
@@ -902,7 +980,7 @@
           render();
         };
       });
-      document.getElementById('btn-switch').onclick = async () => { await signInWithPopup(auth, provider); };
+      document.getElementById('btn-switch').onclick = () => doLogin(false);
       document.getElementById('btn-logout').onclick = () => signOut(auth);
 
       root.querySelectorAll('[data-scope]').forEach(b => {
@@ -1236,12 +1314,23 @@
       }
     }
 
+    getRedirectResult(auth).catch((err) => {
+      state.authError = formatAuthErr(err);
+      render();
+    });
+
     onAuthStateChanged(auth, async (user) => {
       state.user = user;
       state.authReady = true;
       if (user) {
-        await ensureWorkspace(user);
-        await loadAllData();
+        try {
+          state.authError = '';
+          await ensureWorkspace(user);
+          await loadAllData();
+        } catch (err) {
+          state.authError = formatAuthErr(err);
+          render();
+        }
       } else {
         render();
       }
