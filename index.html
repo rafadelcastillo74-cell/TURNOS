@@ -1,0 +1,844 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TurnosPro — Cuadrante Semanal</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+  <style>
+    body { font-family: 'DM Sans', system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+    h1, h2, h3, .font-display { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; }
+    .font-mono-tabular { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    .touch-draggable { touch-action: none; user-select: none; -webkit-user-select: none; }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900">
+  <div id="app"></div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
+    import {
+      getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc,
+      collection, query, where, limit, writeBatch, serverTimestamp
+    } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js';
+
+    const DEFAULT_FIREBASE_CONFIG = {
+  "projectId": "rock-insight-kwh4c",
+  "appId": "1:939442815533:web:a0b933e8c018ed36ac2ea4",
+  "apiKey": "AIzaSyCmcar3jFNnRHv5KlLfGzqFSt-Ykx924CM",
+  "authDomain": "rock-insight-kwh4c.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-1314134e-c221-4566-9693-5d38f7cb1c6f",
+  "storageBucket": "rock-insight-kwh4c.firebasestorage.app",
+  "messagingSenderId": "939442815533",
+  "measurementId": "",
+  "oAuthClientId": "939442815533-6ilm5krj0s99qchprtecaniiea3i3saa.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
+};
+    const STORAGE_KEY = 'turnospro_firebase_cfg_v1';
+    const DEFAULT_TEAM_ID = 'default';
+
+    function loadFirebaseConfig() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) return JSON.parse(raw);
+      } catch {}
+      return DEFAULT_FIREBASE_CONFIG;
+    }
+
+    const cfg = loadFirebaseConfig();
+    const app = initializeApp(cfg);
+    const auth = getAuth(app);
+    const db = cfg.firestoreDatabaseId ? getFirestore(app, cfg.firestoreDatabaseId) : getFirestore(app);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    const DAYS = [
+      { key: 'lun', short: 'Lun', full: 'Lunes' },
+      { key: 'mar', short: 'Mar', full: 'Martes' },
+      { key: 'mie', short: 'Mié', full: 'Miércoles' },
+      { key: 'jue', short: 'Jue', full: 'Jueves' },
+      { key: 'vie', short: 'Vie', full: 'Viernes' },
+      { key: 'sab', short: 'Sáb', full: 'Sábado' },
+      { key: 'dom', short: 'Dom', full: 'Domingo' }
+    ];
+    const MONTHS = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function getMondayIso(date = new Date()) {
+      const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+      const day = d.getDay();
+      d.setDate(d.getDate() + (day === 0 ? -6 : 1 - day));
+      const yy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return yy + '-' + mm + '-' + dd;
+    }
+
+    function addDays(iso, days) {
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(y, m - 1, d + days);
+      const yy = dt.getFullYear();
+      const mm = String(dt.getMonth() + 1).padStart(2, '0');
+      const dd = String(dt.getDate()).padStart(2, '0');
+      return yy + '-' + mm + '-' + dd;
+    }
+
+    function weekIdFromMonday(iso) {
+      return 'sem_' + iso.replace(/-/g, '_');
+    }
+
+    function formatWeekLabel(mondayIso) {
+      const [y, m, d] = mondayIso.split('-').map(Number);
+      const s = new Date(y, m - 1, d);
+      const e = new Date(y, m - 1, d + 6);
+      if (s.getMonth() === e.getMonth()) {
+        return s.getDate() + '–' + e.getDate() + ' ' + MONTHS[e.getMonth()] + ' ' + e.getFullYear();
+      }
+      return s.getDate() + ' ' + MONTHS[s.getMonth()] + ' – ' + e.getDate() + ' ' + MONTHS[e.getMonth()] + ' ' + e.getFullYear();
+    }
+
+    function sanitizeId(raw) {
+      return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'item';
+    }
+
+    function shiftHourString(hhmm, deltaHours) {
+      const [hStr, mStr] = String(hhmm || '').split(':');
+      const h = Number(hStr);
+      const m = Number(mStr);
+      if (!Number.isFinite(h) || !Number.isFinite(m)) return hhmm;
+      const total = (((h * 60 + m + deltaHours * 60) % 1440) + 1440) % 1440;
+      return String(Math.floor(total / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0');
+    }
+
+    function parseOverrides(raw) {
+      if (typeof raw !== 'string' || !raw.trim()) return undefined;
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return undefined;
+        return parsed;
+      } catch {
+        return undefined;
+      }
+    }
+
+    function applyOverrides(shifts, overrides) {
+      if (!overrides) return shifts;
+      return shifts.map(s => {
+        const ov = overrides[s.id];
+        if (!ov) return s;
+        return { ...s, startTime: ov.startTime || s.startTime, endTime: ov.endTime || s.endTime };
+      });
+    }
+
+    function teamSubCol(uid, teamId, sub) {
+      if (!teamId || teamId === DEFAULT_TEAM_ID) return collection(db, 'users', uid, sub);
+      return collection(db, 'users', uid, 'teams', sanitizeId(teamId), sub);
+    }
+
+    function teamSubDoc(uid, teamId, sub, docId) {
+      if (!teamId || teamId === DEFAULT_TEAM_ID) return doc(db, 'users', uid, sub, sanitizeId(docId));
+      return doc(db, 'users', uid, 'teams', sanitizeId(teamId), sub, sanitizeId(docId));
+    }
+
+    function entriesCol(uid, teamId, weekId) {
+      if (!teamId || teamId === DEFAULT_TEAM_ID) return collection(db, 'users', uid, 'weeklySchedules', sanitizeId(weekId), 'entries');
+      return collection(db, 'users', uid, 'teams', sanitizeId(teamId), 'weeklySchedules', sanitizeId(weekId), 'entries');
+    }
+
+    function entryDoc(uid, teamId, weekId, entryId) {
+      if (!teamId || teamId === DEFAULT_TEAM_ID) return doc(db, 'users', uid, 'weeklySchedules', sanitizeId(weekId), 'entries', sanitizeId(entryId));
+      return doc(db, 'users', uid, 'teams', sanitizeId(teamId), 'weeklySchedules', sanitizeId(weekId), 'entries', sanitizeId(entryId));
+    }
+
+    const DEFAULT_SHIFTS = [
+      { id: 'turno_manana', name: 'Mañana', code: 'M', startTime: '08:00', endTime: '16:00', color: '#D97706', minStaff: 2, maxStaff: 4, sortOrder: 1, active: true },
+      { id: 'turno_tarde', name: 'Tarde', code: 'T', startTime: '16:00', endTime: '00:00', color: '#0284C7', minStaff: 2, maxStaff: 4, sortOrder: 2, active: true },
+      { id: 'turno_noche', name: 'Noche', code: 'N', startTime: '00:00', endTime: '08:00', color: '#4338CA', minStaff: 1, maxStaff: 2, sortOrder: 3, active: true }
+    ];
+
+    const state = {
+      user: null,
+      authReady: false,
+      profileTitle: 'Equipo 1',
+      tab: 'cuadrante',
+      weekStart: getMondayIso(),
+      teams: [],
+      activeTeamId: DEFAULT_TEAM_ID,
+      workspaces: {},
+      viewMode: 'all',
+      selectedEntry: null, // { teamId, entryId }
+      avoidMorningAfterNight: true,
+      prioritizePreferred: true,
+      statusMessage: '',
+      openHoursTeamId: null
+    };
+
+    async function ensureWorkspace(user) {
+      const ref = doc(db, 'users', user.uid);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        state.profileTitle = snap.data().teamTitle || 'Equipo 1';
+        return;
+      }
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        uid: user.uid,
+        displayName: (user.displayName || 'Responsable').slice(0, 100),
+        email: (user.email || '').slice(0, 160),
+        teamTitle: 'Equipo 1',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      for (const t of DEFAULT_SHIFTS) {
+        batch.set(doc(db, 'users', user.uid, 'shiftTypes', t.id), {
+          ownerId: user.uid, ...t, createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+      }
+      await batch.commit();
+      state.profileTitle = 'Equipo 1';
+    }
+
+    async function loadAllData() {
+      if (!state.user) return;
+      const uid = state.user.uid;
+      const teamsSnap = await getDocs(query(collection(db, 'users', uid, 'teams'), where('ownerId', '==', uid), limit(30)));
+      const extraTeams = teamsSnap.docs.map(d => ({
+        id: d.id,
+        ownerId: d.data().ownerId,
+        name: d.data().name,
+        description: d.data().description || '',
+        isDefault: false
+      })).sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
+
+      state.teams = [
+        { id: DEFAULT_TEAM_ID, ownerId: uid, name: state.profileTitle || 'Equipo 1', description: 'Equipo principal', isDefault: true },
+        ...extraTeams
+      ];
+      if (!state.teams.some(t => t.id === state.activeTeamId)) {
+        state.activeTeamId = state.teams[0].id;
+      }
+
+      const weekId = weekIdFromMonday(state.weekStart);
+      const nextWs = {};
+      await Promise.all(state.teams.map(async (team) => {
+        const [sSnap, mSnap, wSnap, eSnap] = await Promise.all([
+          getDocs(query(teamSubCol(uid, team.id, 'shiftTypes'), where('ownerId', '==', uid), limit(50))),
+          getDocs(query(teamSubCol(uid, team.id, 'teamMembers'), where('ownerId', '==', uid), limit(100))),
+          getDocs(query(teamSubCol(uid, team.id, 'weeklySchedules'), where('ownerId', '==', uid), limit(52))),
+          getDocs(query(entriesCol(uid, team.id, weekId), where('ownerId', '==', uid), limit(250)))
+        ]);
+        nextWs[team.id] = {
+          shiftTypes: sSnap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0)),
+          teamMembers: mSnap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => String(a.name).localeCompare(String(b.name), 'es')),
+          schedules: wSnap.docs.map(d => ({ id: d.id, ...d.data(), shiftOverrides: parseOverrides(d.data().shiftOverridesJson) })).sort((a, b) => String(b.weekStart).localeCompare(String(a.weekStart))),
+          entries: eSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+        };
+      }));
+      state.workspaces = nextWs;
+      render();
+    }
+
+    async function loadEntriesForCurrentWeek() {
+      if (!state.user) return;
+      const uid = state.user.uid;
+      const weekId = weekIdFromMonday(state.weekStart);
+      await Promise.all(state.teams.map(async (team) => {
+        const snap = await getDocs(query(entriesCol(uid, team.id, weekId), where('ownerId', '==', uid), limit(250)));
+        if (state.workspaces[team.id]) {
+          state.workspaces[team.id].entries = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
+      }));
+      render();
+    }
+
+    function generateSmartScheduleLocal(teamId) {
+      const ws = state.workspaces[teamId];
+      if (!ws) return [];
+      const activeShifts = ws.shiftTypes.filter(s => s.active).sort((a, b) => a.sortOrder - b.sortOrder);
+      const activeMembers = ws.teamMembers.filter(m => m.active);
+      if (activeShifts.length === 0 || activeMembers.length === 0) {
+        alert('Necesitas al menos 1 turno activo y 1 trabajador activo en este equipo.');
+        return [];
+      }
+
+      const counts = new Map(activeMembers.map(m => [m.id, 0]));
+      const dayAssigned = new Set();
+      const nightDays = new Set();
+      const assignments = [];
+
+      const nightShiftIds = new Set(activeShifts.filter(s => s.name.toLowerCase().includes('noche') || s.startTime >= '22:00' || s.startTime < '05:00').map(s => s.id));
+      const morningShiftIds = new Set(activeShifts.filter(s => s.name.toLowerCase().includes('mañana') || (s.startTime >= '06:00' && s.startTime <= '10:00')).map(s => s.id));
+
+      for (let dayIdx = 0; dayIdx < 7; dayIdx++) {
+        const dayKey = DAYS[dayIdx].key;
+        for (const shift of activeShifts) {
+          const target = Math.max(1, shift.minStaff || 1);
+          for (let slot = 0; slot < target; slot++) {
+            const candidates = activeMembers.filter(m => {
+              if (dayAssigned.has(m.id + '::' + dayIdx)) return false;
+              if ((counts.get(m.id) || 0) >= (m.maxWeeklyShifts || 5)) return false;
+              if (Array.isArray(m.unavailableDays) && m.unavailableDays.includes(dayKey)) return false;
+              if (Array.isArray(m.allowedShiftIds) && m.allowedShiftIds.length > 0 && !m.allowedShiftIds.includes(shift.id)) return false;
+              if (state.avoidMorningAfterNight && morningShiftIds.has(shift.id) && nightDays.has(m.id + '::' + (dayIdx - 1))) return false;
+              return true;
+            });
+            if (candidates.length === 0) continue;
+            candidates.sort((a, b) => {
+              const prefA = state.prioritizePreferred && Array.isArray(a.preferredShiftIds) && a.preferredShiftIds.includes(shift.id) ? 0 : 1;
+              const prefB = state.prioritizePreferred && Array.isArray(b.preferredShiftIds) && b.preferredShiftIds.includes(shift.id) ? 0 : 1;
+              if (prefA !== prefB) return prefA - prefB;
+              return (counts.get(a.id) || 0) - (counts.get(b.id) || 0);
+            });
+            const chosen = candidates[0];
+            counts.set(chosen.id, (counts.get(chosen.id) || 0) + 1);
+            dayAssigned.add(chosen.id + '::' + dayIdx);
+            if (nightShiftIds.has(shift.id)) nightDays.add(chosen.id + '::' + dayIdx);
+            assignments.push({ dayIndex: dayIdx, shiftTypeId: shift.id, memberId: chosen.id, memberName: chosen.name, note: '' });
+          }
+        }
+      }
+      return assignments;
+    }
+
+    async function saveGeneratedWeek(teamId, assignments) {
+      const uid = state.user.uid;
+      const weekId = weekIdFromMonday(state.weekStart);
+      const ws = state.workspaces[teamId];
+      const schedRef = teamSubDoc(uid, teamId, 'weeklySchedules', weekId);
+      const existingSnap = await getDoc(schedRef);
+      const batch = writeBatch(db);
+      const label = formatWeekLabel(state.weekStart);
+      const summary = 'Cuadrante generado automáticamente con ' + assignments.length + ' turnos asignados.';
+
+      if (existingSnap.exists()) {
+        batch.update(schedRef, { label, summary, updatedAt: serverTimestamp() });
+      } else {
+        batch.set(schedRef, {
+          ownerId: uid, weekStart: state.weekStart, label, instructions: '', summary, status: 'draft',
+          createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+      }
+
+      for (const old of (ws?.entries || [])) {
+        batch.delete(entryDoc(uid, teamId, weekId, old.id));
+      }
+      assignments.forEach((a, idx) => {
+        const eid = sanitizeId('e_' + Date.now() + '_' + idx);
+        batch.set(entryDoc(uid, teamId, weekId, eid), {
+          ownerId: uid, weekId, dayIndex: a.dayIndex, shiftTypeId: a.shiftTypeId,
+          memberId: a.memberId, memberName: a.memberName, note: '',
+          createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+      });
+
+      await batch.commit();
+      state.statusMessage = summary;
+      await loadAllData();
+    }
+
+    async function moveEntry(teamId, entryId, targetDayIndex, targetShiftId) {
+      const uid = state.user.uid;
+      const weekId = weekIdFromMonday(state.weekStart);
+      const ws = state.workspaces[teamId];
+      const entry = ws?.entries.find(e => e.id === entryId);
+      if (!entry) return;
+      if (entry.dayIndex === targetDayIndex && entry.shiftTypeId === targetShiftId) return;
+      entry.dayIndex = targetDayIndex;
+      entry.shiftTypeId = targetShiftId;
+      state.selectedEntry = null;
+      render();
+      await updateDoc(entryDoc(uid, teamId, weekId, entryId), {
+        dayIndex: targetDayIndex, shiftTypeId: targetShiftId, updatedAt: serverTimestamp()
+      });
+    }
+
+    async function deleteEntry(teamId, entryId) {
+      const uid = state.user.uid;
+      const weekId = weekIdFromMonday(state.weekStart);
+      const ws = state.workspaces[teamId];
+      if (ws) ws.entries = ws.entries.filter(e => e.id !== entryId);
+      render();
+      await deleteDoc(entryDoc(uid, teamId, weekId, entryId));
+    }
+
+    function attachDragHandlers() {
+      let drag = null;
+      const root = document.getElementById('app');
+      root.querySelectorAll('[data-entry-id]').forEach(el => {
+        el.addEventListener('pointerdown', (e) => {
+          if (e.target.closest('[data-del-entry]')) return;
+          const entryId = el.getAttribute('data-entry-id');
+          const teamId = el.getAttribute('data-team-id');
+          const ws = state.workspaces[teamId];
+          const entry = ws?.entries.find(x => x.id === entryId);
+          if (!entry) return;
+          drag = { teamId, entryId, name: entry.memberName, startX: e.clientX, startY: e.clientY, active: false, hoverCell: null, ghost: null };
+
+          const onMove = (me) => {
+            if (!drag) return;
+            const dist = Math.hypot(me.clientX - drag.startX, me.clientY - drag.startY);
+            if (!drag.active && dist < 6) return;
+            if (!drag.active) {
+              drag.active = true;
+              const g = document.createElement('div');
+              g.className = 'fixed z-50 pointer-events-none px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold shadow-lg';
+              g.textContent = drag.name;
+              document.body.appendChild(g);
+              drag.ghost = g;
+            }
+            drag.ghost.style.left = (me.clientX + 12) + 'px';
+            drag.ghost.style.top = (me.clientY - 16) + 'px';
+            const els = document.elementsFromPoint(me.clientX, me.clientY);
+            const prefix = drag.teamId + '::';
+            let cell = null;
+            for (const item of els) {
+              const attr = item.getAttribute('data-drop-cell');
+              if (attr && attr.startsWith(prefix)) { cell = attr; break; }
+            }
+            drag.hoverCell = cell;
+            root.querySelectorAll('[data-drop-cell]').forEach(td => {
+              const match = td.getAttribute('data-drop-cell') === cell;
+              td.classList.toggle('ring-2', match);
+              td.classList.toggle('ring-indigo-500', match);
+              td.classList.toggle('bg-indigo-50', match);
+            });
+          };
+
+          const onUp = async () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            if (!drag) return;
+            if (drag.ghost) drag.ghost.remove();
+            const final = drag;
+            drag = null;
+            if (!final.active) {
+              const same = state.selectedEntry && state.selectedEntry.entryId === final.entryId;
+              state.selectedEntry = same ? null : { teamId: final.teamId, entryId: final.entryId };
+              render();
+              return;
+            }
+            if (final.hoverCell) {
+              const [cTeam, dStr, sId] = final.hoverCell.split('::');
+              if (cTeam === final.teamId) {
+                await moveEntry(final.teamId, final.entryId, Number(dStr), sId);
+              } else {
+                render();
+              }
+            } else {
+              render();
+            }
+          };
+
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+      });
+    }
+
+    function render() {
+      const root = document.getElementById('app');
+      if (!state.authReady) {
+        root.innerHTML = '<div class="min-h-screen flex items-center justify-center text-sm text-slate-500">Cargando aplicación...</div>';
+        return;
+      }
+
+      if (!state.user) {
+        root.innerHTML = `
+          <div class="min-h-screen flex items-center justify-center p-6">
+            <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 space-y-5 text-center">
+              <h1 class="text-2xl font-bold text-slate-900">TurnosPro</h1>
+              <p class="text-sm text-slate-600">Conecta con tu cuenta de Google y Firebase para gestionar varios equipos independientes, planificar semanas futuras y descargar cuadrantes en PDF.</p>
+              <button id="btn-login" class="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg">Entrar con Google</button>
+              <button id="btn-cfg" class="text-xs text-slate-500 hover:text-slate-800 underline">Configurar proyecto Firebase</button>
+            </div>
+          </div>`;
+        document.getElementById('btn-login').onclick = async () => { await signInWithPopup(auth, provider); };
+        document.getElementById('btn-cfg').onclick = () => {
+          const val = prompt('Pega el JSON de configuración de Firebase:', JSON.stringify(cfg));
+          if (val) { localStorage.setItem(STORAGE_KEY, val); location.reload(); }
+        };
+        return;
+      }
+
+      const activeTeam = state.teams.find(t => t.id === state.activeTeamId) || state.teams[0];
+      const activeWs = activeTeam ? state.workspaces[activeTeam.id] : null;
+      const weekLabel = formatWeekLabel(state.weekStart);
+      const weekId = weekIdFromMonday(state.weekStart);
+      const currentMonday = getMondayIso();
+
+      const teamsBarHtml = `
+        <div class="bg-white border border-slate-200 rounded-xl p-4 space-y-3 mb-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="prev-week" class="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50">Anterior</button>
+              <span class="text-sm font-semibold text-slate-900 px-1">${esc(weekLabel)}</span>
+              <button id="next-week" class="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50">Siguiente</button>
+              <input id="pick-week-date" type="date" value="${esc(state.weekStart)}" class="border border-slate-200 rounded-lg px-2 py-1 text-xs font-mono-tabular" />
+              <div class="flex items-center gap-1 border border-slate-200 rounded-lg p-1 bg-slate-50 text-[11px]">
+                <button data-jump-offset="0" class="px-2 py-0.5 rounded ${state.weekStart === currentMonday ? 'bg-white font-semibold text-indigo-700' : 'text-slate-600'}">Actual</button>
+                <button data-jump-offset="7" class="px-2 py-0.5 rounded ${state.weekStart === addDays(currentMonday, 7) ? 'bg-white font-semibold text-indigo-700' : 'text-slate-600'}">+1 sem</button>
+                <button data-jump-offset="14" class="px-2 py-0.5 rounded ${state.weekStart === addDays(currentMonday, 14) ? 'bg-white font-semibold text-indigo-700' : 'text-slate-600'}">+2 sem</button>
+                <button data-jump-offset="21" class="px-2 py-0.5 rounded ${state.weekStart === addDays(currentMonday, 21) ? 'bg-white font-semibold text-indigo-700' : 'text-slate-600'}">+3 sem</button>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btn-pdf" class="px-3.5 py-2 text-xs font-medium border border-slate-300 bg-white text-slate-800 rounded-lg hover:bg-slate-50">Descargar PDF</button>
+              <button id="btn-gen" class="px-4 py-2 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Generar ${esc(activeTeam?.name || 'equipo')}</button>
+            </div>
+          </div>
+
+          <div class="border-t border-slate-100 pt-3 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-medium text-slate-500">Equipos:</span>
+              ${state.teams.map(t => `
+                <button data-select-team="${esc(t.id)}" class="px-3 py-1.5 text-xs rounded-lg border ${t.id === state.activeTeamId ? 'bg-indigo-50 border-indigo-300 text-indigo-950 font-semibold' : 'bg-slate-50 border-slate-200 text-slate-700'}">
+                  ${esc(t.name)}
+                </button>
+              `).join('')}
+              <button id="btn-new-team" class="px-3 py-1.5 text-xs font-medium rounded-lg border border-dashed border-indigo-300 text-indigo-700 hover:bg-indigo-50">+ Nuevo equipo</button>
+            </div>
+            ${state.teams.length > 1 && state.tab === 'cuadrante' ? `
+              <div class="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
+                <button data-view-mode="all" class="px-2.5 py-1 rounded ${state.viewMode === 'all' ? 'bg-white font-semibold' : ''}">Mapa completo (${state.teams.length})</button>
+                <button data-view-mode="single" class="px-2.5 py-1 rounded ${state.viewMode === 'single' ? 'bg-white font-semibold' : ''}">Solo ${esc(activeTeam?.name || '')}</button>
+              </div>
+            ` : ''}
+          </div>
+        </div>`;
+
+      let mainHtml = teamsBarHtml;
+      if (state.tab === 'cuadrante') {
+        const listTeams = state.teams.length > 1 && state.viewMode === 'all' ? state.teams : (activeTeam ? [activeTeam] : []);
+        mainHtml += `
+          ${state.statusMessage ? '<div class="mb-4 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 text-xs text-emerald-900">' + esc(state.statusMessage) + '</div>' : ''}
+          <div class="space-y-8">
+            ${listTeams.map((team, tIdx) => {
+              const ws = state.workspaces[team.id] || { shiftTypes: [], teamMembers: [], schedules: [], entries: [] };
+              const sched = ws.schedules.find(s => s.id === weekId);
+              const baseActiveShifts = ws.shiftTypes.filter(s => s.active).sort((a, b) => a.sortOrder - b.sortOrder);
+              const effectiveShifts = applyOverrides(baseActiveShifts, sched?.shiftOverrides);
+              return `
+                <section class="space-y-3">
+                  <div class="bg-white border border-slate-200 rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs font-mono-tabular text-slate-400">#${tIdx + 1}</span>
+                      <h2 class="text-base font-bold text-slate-900">${esc(team.name)}</h2>
+                      <span class="text-xs text-slate-500">· ${ws.teamMembers.filter(m => m.active).length} personas</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 text-xs">
+                      <button data-offset-week-team="${esc(team.id)}" data-delta="-1" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50">-1h esta semana</button>
+                      <button data-offset-week-team="${esc(team.id)}" data-delta="1" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50">+1h esta semana</button>
+                    </div>
+                  </div>
+                  <div class="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                    <table class="w-full min-w-[860px] border-collapse">
+                      <thead>
+                        <tr class="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                          <th class="w-40 text-left px-4 py-3 border-r border-slate-200">Turno</th>
+                          ${DAYS.map((d, i) => '<th class="px-3 py-3 text-left border-r last:border-r-0 border-slate-200">' + d.short + ' <span class="font-mono-tabular text-slate-400">' + addDays(state.weekStart, i).slice(8) + '</span></th>').join('')}
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-slate-200">
+                        ${effectiveShifts.map(s => `
+                          <tr class="align-top">
+                            <td class="px-4 py-3 bg-slate-50/50 border-r border-slate-200">
+                              <div class="text-sm font-semibold text-slate-900">${esc(s.name)}</div>
+                              <div class="text-xs font-mono-tabular text-slate-500">${esc(s.startTime)}–${esc(s.endTime)}</div>
+                            </td>
+                            ${DAYS.map((_, idx) => {
+                              const cellEntries = ws.entries.filter(e => e.dayIndex === idx && e.shiftTypeId === s.id);
+                              const isSelCell = state.selectedEntry && state.selectedEntry.teamId === team.id;
+                              return `
+                                <td data-drop-cell="${esc(team.id)}::${idx}::${esc(s.id)}" class="p-2.5 border-r last:border-r-0 border-slate-200 min-h-[92px] ${isSelCell ? 'hover:bg-indigo-50/50 cursor-pointer' : ''}">
+                                  <div class="flex flex-col gap-1.5">
+                                    ${cellEntries.map(e => `
+                                      <div data-team-id="${esc(team.id)}" data-entry-id="${esc(e.id)}" class="touch-draggable flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-grab ${state.selectedEntry?.entryId === e.id ? 'border-indigo-600 bg-indigo-50' : 'border-slate-200 bg-slate-50'}">
+                                        <span class="truncate">${esc(e.memberName)}</span>
+                                        <button data-del-team="${esc(team.id)}" data-del-entry="${esc(e.id)}" class="text-slate-400 hover:text-rose-600 px-1">×</button>
+                                      </div>
+                                    `).join('')}
+                                  </div>
+                                </td>
+                              `;
+                            }).join('')}
+                          </tr>
+                        `).join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>`;
+            }).join('')}
+          </div>`;
+      } else if (state.tab === 'equipo' && activeWs) {
+        mainHtml += `
+          <div class="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between">
+              <h2 class="text-base font-semibold text-slate-900">Equipo · ${esc(activeTeam.name)} (${activeWs.teamMembers.length})</h2>
+              <button id="btn-add-member" class="px-4 py-2 text-xs font-medium bg-indigo-600 text-white rounded-lg">+ Añadir persona</button>
+            </div>
+            <div class="divide-y divide-slate-100">
+              ${activeWs.teamMembers.map(m => `
+                <div class="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div class="font-semibold text-slate-900">${esc(m.name)}</div>
+                    <div class="text-slate-500">Máx ${m.maxWeeklyShifts} turnos/sem · ${esc(m.notes || 'Sin comentarios')}</div>
+                  </div>
+                  <button data-del-member="${esc(m.id)}" class="text-rose-600 hover:underline">Eliminar</button>
+                </div>
+              `).join('') || '<p class="text-xs text-slate-500 py-4">Sin miembros todavía.</p>'}
+            </div>
+          </div>`;
+      } else if (state.tab === 'turnos' && activeWs) {
+        mainHtml += `
+          <div class="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between">
+              <h2 class="text-base font-semibold text-slate-900">Turnos · ${esc(activeTeam.name)}</h2>
+              <button id="btn-add-shift" class="px-4 py-2 text-xs font-medium bg-indigo-600 text-white rounded-lg">+ Nuevo turno</button>
+            </div>
+            <div class="divide-y divide-slate-100 text-xs">
+              ${activeWs.shiftTypes.map(s => `
+                <div class="py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div><span class="font-semibold">${esc(s.name)}</span> (${esc(s.code)}) · <span class="font-mono-tabular">${esc(s.startTime)}–${esc(s.endTime)}</span></div>
+                  <div class="flex items-center gap-3">
+                    <span class="font-mono-tabular text-slate-500">Mín ${s.minStaff} / Máx ${s.maxStaff}</span>
+                    <button data-edit-shift-time="${esc(s.id)}" class="text-indigo-600 hover:underline">Cambiar horario</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+      } else if (activeWs) {
+        mainHtml += `
+          <div class="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h2 class="text-base font-semibold text-slate-900">Semanas guardadas · ${esc(activeTeam.name)}</h2>
+            ${activeWs.schedules.map(sc => `
+              <div class="py-2.5 border-b border-slate-100 flex items-center justify-between text-xs">
+                <div><span class="font-semibold">${esc(sc.label)}</span> · ${esc(sc.summary)}</div>
+                <button data-open-week="${esc(sc.weekStart)}" class="px-3 py-1.5 bg-indigo-600 text-white rounded-lg">Abrir</button>
+              </div>
+            `).join('') || '<p class="text-xs text-slate-500">Sin semanas guardadas todavía.</p>'}
+          </div>`;
+      }
+
+      root.innerHTML = `
+        <header class="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
+          <span class="text-lg font-bold font-display text-slate-900 whitespace-nowrap">TurnosPro</span>
+          <nav class="flex items-center gap-6 text-sm font-medium">
+            ${['cuadrante','equipo','turnos','historial'].map(t => `
+              <button data-tab="${t}" class="capitalize whitespace-nowrap ${state.tab === t ? 'text-indigo-600 underline underline-offset-8' : 'text-slate-600 hover:text-slate-900'}">${t}</button>
+            `).join('')}
+          </nav>
+          <div class="flex items-center gap-3 shrink-0 text-xs">
+            <span class="hidden sm:inline text-slate-500 truncate max-w-[180px]">${esc(state.user.email || '')}</span>
+            <button id="btn-switch" class="px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Cambiar cuenta</button>
+            <button id="btn-logout" class="px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Salir</button>
+          </div>
+        </header>
+        <main class="max-w-7xl mx-auto p-6">${mainHtml}</main>`;
+
+      root.querySelectorAll('[data-tab]').forEach(btn => {
+        btn.onclick = () => { state.tab = btn.getAttribute('data-tab'); render(); };
+      });
+      document.getElementById('btn-switch').onclick = async () => { await signInWithPopup(auth, provider); };
+      document.getElementById('btn-logout').onclick = () => signOut(auth);
+
+      document.getElementById('prev-week').onclick = async () => { state.weekStart = addDays(state.weekStart, -7); await loadEntriesForCurrentWeek(); };
+      document.getElementById('next-week').onclick = async () => { state.weekStart = addDays(state.weekStart, 7); await loadEntriesForCurrentWeek(); };
+      document.getElementById('pick-week-date').onchange = async (e) => {
+        if (!e.target.value) return;
+        state.weekStart = getMondayIso(new Date(e.target.value + 'T12:00:00'));
+        await loadEntriesForCurrentWeek();
+      };
+      root.querySelectorAll('[data-jump-offset]').forEach(b => {
+        b.onclick = async () => {
+          state.weekStart = addDays(currentMonday, Number(b.getAttribute('data-jump-offset')));
+          await loadEntriesForCurrentWeek();
+        };
+      });
+      root.querySelectorAll('[data-select-team]').forEach(b => {
+        b.onclick = () => { state.activeTeamId = b.getAttribute('data-select-team'); render(); };
+      });
+      root.querySelectorAll('[data-view-mode]').forEach(b => {
+        b.onclick = () => { state.viewMode = b.getAttribute('data-view-mode'); render(); };
+      });
+      document.getElementById('btn-new-team').onclick = async () => {
+        const name = prompt('Nombre del nuevo equipo (ej. Equipo ' + (state.teams.length + 1) + '):');
+        if (!name || !name.trim()) return;
+        const safeId = sanitizeId('eq_' + Date.now());
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'users', state.user.uid, 'teams', safeId), {
+          ownerId: state.user.uid, name: name.trim().slice(0, 80), description: '',
+          createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+        for (const t of DEFAULT_SHIFTS) {
+          batch.set(doc(db, 'users', state.user.uid, 'teams', safeId, 'shiftTypes', t.id), {
+            ownerId: state.user.uid, ...t, createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+          });
+        }
+        await batch.commit();
+        state.activeTeamId = safeId;
+        await loadAllData();
+      };
+
+      document.getElementById('btn-pdf').onclick = () => {
+        if (!window.jspdf || !window.jspdf.jsPDF) { alert('No se pudo cargar el generador de PDF.'); return; }
+        const pdfDoc = new window.jspdf.jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+        const exportTeams = state.teams.length > 1 && state.viewMode === 'all' ? state.teams : [activeTeam];
+        exportTeams.forEach((team, idx) => {
+          if (idx > 0) pdfDoc.addPage('a4', 'landscape');
+          const ws = state.workspaces[team.id] || { shiftTypes: [], entries: [], schedules: [] };
+          const sched = ws.schedules.find(s => s.id === weekId);
+          const effShifts = applyOverrides(ws.shiftTypes.filter(s => s.active).sort((a, b) => a.sortOrder - b.sortOrder), sched?.shiftOverrides);
+          pdfDoc.setFont('helvetica', 'bold');
+          pdfDoc.setFontSize(15);
+          pdfDoc.text(team.name + ' — Cuadrante semanal: ' + weekLabel, 14, 16);
+          const head = [['Turno / Horario', ...DAYS.map((d, i) => d.short + ' ' + addDays(state.weekStart, i).slice(8))]];
+          const body = effShifts.map(s => [
+            s.name + ' (' + s.code + ')\n' + s.startTime + ' - ' + s.endTime,
+            ...DAYS.map((_, dIdx) => {
+              const names = ws.entries.filter(e => e.shiftTypeId === s.id && e.dayIndex === dIdx).map(e => e.memberName);
+              return names.length ? names.join('\n') : '—';
+            })
+          ]);
+          pdfDoc.autoTable({ startY: 22, head, body, theme: 'grid', styles: { fontSize: 9, cellPadding: 3 } });
+        });
+        pdfDoc.save('planning-' + state.weekStart + '.pdf');
+      };
+
+      document.getElementById('btn-gen').onclick = async () => {
+        if (!activeTeam) return;
+        const list = generateSmartScheduleLocal(activeTeam.id);
+        if (list.length > 0) await saveGeneratedWeek(activeTeam.id, list);
+      };
+
+      if (state.tab === 'cuadrante') {
+        root.querySelectorAll('[data-offset-week-team]').forEach(b => {
+          b.onclick = async () => {
+            const tId = b.getAttribute('data-offset-week-team');
+            const delta = Number(b.getAttribute('data-delta'));
+            const ws = state.workspaces[tId];
+            if (!ws) return;
+            const sched = ws.schedules.find(s => s.id === weekId);
+            const eff = applyOverrides(ws.shiftTypes.filter(s => s.active), sched?.shiftOverrides);
+            const overrides = {};
+            for (const s of eff) {
+              overrides[s.id] = { startTime: shiftHourString(s.startTime, delta), endTime: shiftHourString(s.endTime, delta) };
+            }
+            const ref = teamSubDoc(state.user.uid, tId, 'weeklySchedules', weekId);
+            const snap = await getDoc(ref);
+            const json = JSON.stringify(overrides);
+            if (snap.exists()) {
+              await updateDoc(ref, { shiftOverridesJson: json, updatedAt: serverTimestamp() });
+            } else {
+              await setDoc(ref, {
+                ownerId: state.user.uid, weekStart: state.weekStart, label: weekLabel,
+                instructions: '', summary: 'Horarios personalizados para esta semana.', status: 'draft',
+                shiftOverridesJson: json, createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+              });
+            }
+            await loadAllData();
+          };
+        });
+        root.querySelectorAll('[data-del-entry]').forEach(b => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            deleteEntry(b.getAttribute('data-del-team'), b.getAttribute('data-del-entry'));
+          };
+        });
+        root.querySelectorAll('[data-drop-cell]').forEach(td => {
+          td.onclick = async () => {
+            if (!state.selectedEntry) return;
+            const [cTeam, dStr, sId] = td.getAttribute('data-drop-cell').split('::');
+            if (cTeam === state.selectedEntry.teamId) {
+              await moveEntry(cTeam, state.selectedEntry.entryId, Number(dStr), sId);
+            }
+          };
+        });
+        attachDragHandlers();
+      } else if (state.tab === 'equipo' && activeTeam) {
+        document.getElementById('btn-add-member').onclick = async () => {
+          const name = prompt('Nombre de la persona:');
+          if (!name || !name.trim()) return;
+          const allowed = (activeWs?.shiftTypes || []).filter(s => s.active).map(s => s.id);
+          const notes = prompt('Comentarios o preferencias (opcional):', '') || '';
+          const id = sanitizeId('persona_' + Date.now());
+          await setDoc(teamSubDoc(state.user.uid, activeTeam.id, 'teamMembers', id), {
+            ownerId: state.user.uid, name: name.trim().slice(0, 80), role: '',
+            allowedShiftIds: allowed, preferredShiftIds: [], unavailableDays: [],
+            maxWeeklyShifts: 5, notes: notes.slice(0, 400), active: true,
+            createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+          });
+          await loadAllData();
+        };
+        root.querySelectorAll('[data-del-member]').forEach(b => {
+          b.onclick = async () => {
+            await deleteDoc(teamSubDoc(state.user.uid, activeTeam.id, 'teamMembers', b.getAttribute('data-del-member')));
+            await loadAllData();
+          };
+        });
+      } else if (state.tab === 'turnos' && activeTeam) {
+        document.getElementById('btn-add-shift').onclick = async () => {
+          const name = prompt('Nombre del nuevo turno (ej. Mañana sol):');
+          if (!name || !name.trim()) return;
+          const startTime = prompt('Hora inicio (HH:MM):', '07:00') || '07:00';
+          const endTime = prompt('Hora fin (HH:MM):', '15:00') || '15:00';
+          const id = sanitizeId('turno_' + Date.now());
+          await setDoc(teamSubDoc(state.user.uid, activeTeam.id, 'shiftTypes', id), {
+            ownerId: state.user.uid, name: name.trim().slice(0, 60),
+            code: name.trim().slice(0, 3).toUpperCase(), startTime, endTime,
+            color: '#059669', minStaff: 1, maxStaff: 3, sortOrder: (activeWs?.shiftTypes.length || 0) + 1,
+            active: true, createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+          });
+          await loadAllData();
+        };
+        root.querySelectorAll('[data-edit-shift-time]').forEach(b => {
+          b.onclick = async () => {
+            const sid = b.getAttribute('data-edit-shift-time');
+            const sh = activeWs?.shiftTypes.find(x => x.id === sid);
+            if (!sh) return;
+            const startTime = prompt('Nueva hora entrada (HH:MM):', sh.startTime) || sh.startTime;
+            const endTime = prompt('Nueva hora salida (HH:MM):', sh.endTime) || sh.endTime;
+            await updateDoc(teamSubDoc(state.user.uid, activeTeam.id, 'shiftTypes', sid), {
+              startTime, endTime, updatedAt: serverTimestamp()
+            });
+            await loadAllData();
+          };
+        });
+      } else if (state.tab === 'historial') {
+        root.querySelectorAll('[data-open-week]').forEach(b => {
+          b.onclick = async () => {
+            state.weekStart = b.getAttribute('data-open-week');
+            state.tab = 'cuadrante';
+            await loadEntriesForCurrentWeek();
+          };
+        });
+      }
+    }
+
+    onAuthStateChanged(auth, async (user) => {
+      state.user = user;
+      state.authReady = true;
+      if (user) {
+        await ensureWorkspace(user);
+        await loadAllData();
+      } else {
+        render();
+      }
+    });
+  </script>
+</body>
+</html>
