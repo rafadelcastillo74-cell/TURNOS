@@ -184,7 +184,11 @@
       avoidMorningAfterNight: true,
       prioritizePreferred: true,
       statusMessage: '',
-      openHoursTeamId: null
+      openHoursTeamId: null,
+      showGenModal: false,
+      genWeekCount: 1,
+      genRotationMode: 'fixed_shift_rest_rot',
+      genCriteria: ''
     };
 
     async function ensureWorkspace(user) {
@@ -265,7 +269,15 @@
       render();
     }
 
-    function generateSmartScheduleLocal(teamId) {
+    function parseRestPairsFromCriteria(text) {
+      const lc = String(text || '').toLowerCase();
+      if (lc.includes('lunes') && lc.includes('martes') && lc.includes('jueves')) {
+        return [[0, 1], [1, 2], [3, 4]];
+      }
+      return [[0, 1], [1, 2], [3, 4], [5, 6]];
+    }
+
+    function generateRotatedWeekLocal(teamId, weekOffset, prevWeekEntries, rotationMode, criteriaText) {
       const ws = state.workspaces[teamId];
       if (!ws) return [];
       const activeShifts = ws.shiftTypes.filter(s => s.active).sort((a, b) => a.sortOrder - b.sortOrder);
@@ -275,10 +287,55 @@
         return [];
       }
 
+      if (rotationMode === 'fixed_shift_rest_rot') {
+        const restPairs = parseRestPairsFromCriteria(criteriaText);
+        // Determine previous shift index per member if prevWeekEntries exists
+        const prevPrimaryShift = new Map();
+        if (Array.isArray(prevWeekEntries) && prevWeekEntries.length > 0) {
+          for (const m of activeMembers) {
+            const firstEntry = prevWeekEntries.find(e => e.memberId === m.id);
+            if (firstEntry) prevPrimaryShift.set(m.id, firstEntry.shiftTypeId);
+          }
+        }
+
+        const assignments = [];
+        activeMembers.forEach((member, mIdx) => {
+          const allowed = activeShifts.filter(s => !Array.isArray(member.allowedShiftIds) || member.allowedShiftIds.length === 0 || member.allowedShiftIds.includes(s.id));
+          const pool = allowed.length > 0 ? allowed : activeShifts;
+
+          let shiftIdx = (mIdx + weekOffset) % pool.length;
+          if (prevPrimaryShift.has(member.id)) {
+            const prevIdx = pool.findIndex(s => s.id === prevPrimaryShift.get(member.id));
+            if (prevIdx >= 0) shiftIdx = (prevIdx + 1) % pool.length;
+          }
+          const chosenShift = pool[shiftIdx];
+          const pair = restPairs[(mIdx + weekOffset) % restPairs.length];
+          let assignedCount = 0;
+
+          for (let dayIdx = 0; dayIdx < 7; dayIdx++) {
+            if (assignedCount >= (member.maxWeeklyShifts || 5)) break;
+            if (pair.includes(dayIdx)) continue;
+            const dayKey = DAYS[dayIdx].key;
+            if (Array.isArray(member.unavailableDays) && member.unavailableDays.includes(dayKey)) continue;
+            assignments.push({
+              dayIndex: dayIdx,
+              shiftTypeId: chosenShift.id,
+              memberId: member.id,
+              memberName: member.name,
+              note: ''
+            });
+            assignedCount++;
+          }
+        });
+        return assignments;
+      }
+
+      // Equitative rotation fallback
       const counts = new Map(activeMembers.map(m => [m.id, 0]));
       const dayAssigned = new Set();
       const nightDays = new Set();
       const assignments = [];
+      const rotatedMembers = activeMembers.map((_, i) => activeMembers[(i + weekOffset) % activeMembers.length]);
 
       const nightShiftIds = new Set(activeShifts.filter(s => s.name.toLowerCase().includes('noche') || s.startTime >= '22:00' || s.startTime < '05:00').map(s => s.id));
       const morningShiftIds = new Set(activeShifts.filter(s => s.name.toLowerCase().includes('mañana') || (s.startTime >= '06:00' && s.startTime <= '10:00')).map(s => s.id));
@@ -288,7 +345,7 @@
         for (const shift of activeShifts) {
           const target = Math.max(1, shift.minStaff || 1);
           for (let slot = 0; slot < target; slot++) {
-            const candidates = activeMembers.filter(m => {
+            const candidates = rotatedMembers.filter(m => {
               if (dayAssigned.has(m.id + '::' + dayIdx)) return false;
               if ((counts.get(m.id) || 0) >= (m.maxWeeklyShifts || 5)) return false;
               if (Array.isArray(m.unavailableDays) && m.unavailableDays.includes(dayKey)) return false;
@@ -314,28 +371,26 @@
       return assignments;
     }
 
-    async function saveGeneratedWeek(teamId, assignments) {
+    async function saveGeneratedWeekAt(teamId, targetWeekStart, assignments, instructionsText) {
       const uid = state.user.uid;
-      const weekId = weekIdFromMonday(state.weekStart);
-      const ws = state.workspaces[teamId];
+      const weekId = weekIdFromMonday(targetWeekStart);
       const schedRef = teamSubDoc(uid, teamId, 'weeklySchedules', weekId);
       const existingSnap = await getDoc(schedRef);
+      const oldEntriesSnap = await getDocs(query(entriesCol(uid, teamId, weekId), where('ownerId', '==', uid), limit(250)));
       const batch = writeBatch(db);
-      const label = formatWeekLabel(state.weekStart);
-      const summary = 'Cuadrante generado automáticamente con ' + assignments.length + ' turnos asignados.';
+      const label = formatWeekLabel(targetWeekStart);
+      const summary = 'Cuadrante generado con ' + assignments.length + ' turnos asignados.';
 
       if (existingSnap.exists()) {
-        batch.update(schedRef, { label, summary, updatedAt: serverTimestamp() });
+        batch.update(schedRef, { label, instructions: (instructionsText || '').slice(0, 1000), summary, updatedAt: serverTimestamp() });
       } else {
         batch.set(schedRef, {
-          ownerId: uid, weekStart: state.weekStart, label, instructions: '', summary, status: 'draft',
+          ownerId: uid, weekStart: targetWeekStart, label, instructions: (instructionsText || '').slice(0, 1000), summary, status: 'draft',
           createdAt: serverTimestamp(), updatedAt: serverTimestamp()
         });
       }
 
-      for (const old of (ws?.entries || [])) {
-        batch.delete(entryDoc(uid, teamId, weekId, old.id));
-      }
+      oldEntriesSnap.docs.forEach(d => batch.delete(d.ref));
       assignments.forEach((a, idx) => {
         const eid = sanitizeId('e_' + Date.now() + '_' + idx);
         batch.set(entryDoc(uid, teamId, weekId, eid), {
@@ -346,7 +401,36 @@
       });
 
       await batch.commit();
-      state.statusMessage = summary;
+      return label;
+    }
+
+    async function generateAndSaveMultiWeek(teamId, weekCount, rotationMode, criteriaText) {
+      const ws = state.workspaces[teamId];
+      let prevEntries = [];
+      if (ws && ws.schedules.length > 0) {
+        const prior = ws.schedules.filter(s => s.weekStart < state.weekStart).sort((a, b) => String(b.weekStart).localeCompare(String(a.weekStart)))[0];
+        if (prior) {
+          const snap = await getDocs(query(entriesCol(state.user.uid, teamId, prior.id), where('ownerId', '==', state.user.uid), limit(250)));
+          prevEntries = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
+      }
+
+      const labels = [];
+      for (let i = 0; i < weekCount; i++) {
+        const targetStart = addDays(state.weekStart, i * 7);
+        const list = generateRotatedWeekLocal(teamId, i, prevEntries, rotationMode, criteriaText);
+        if (list.length === 0) break;
+        const lbl = await saveGeneratedWeekAt(teamId, targetStart, list, criteriaText);
+        labels.push(lbl);
+        prevEntries = list;
+      }
+
+      if (labels.length > 0) {
+        state.statusMessage = labels.length === 1
+          ? 'Cuadrante generado para ' + labels[0] + '.'
+          : 'Se han generado y rotado ' + labels.length + ' semanas: ' + labels.join(' · ') + '.';
+      }
+      state.showGenModal = false;
       await loadAllData();
     }
 
@@ -634,6 +718,53 @@
           </div>`;
       }
 
+      const genModalHtml = state.showGenModal ? `
+        <div id="gen-modal-backdrop" class="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
+          <div id="gen-modal-box" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl">
+            <div class="flex items-start justify-between">
+              <div>
+                <h3 class="text-sm font-semibold text-slate-900">¿Para cuántas semanas quieres generar los turnos?</h3>
+                <p class="text-xs text-slate-500 mt-0.5">Equipo: <strong>${esc(activeTeam?.name || '')}</strong> · Inicio: <strong>${esc(weekLabel)}</strong></p>
+              </div>
+              <button id="btn-close-gen" class="text-slate-400 hover:text-slate-700 text-sm px-2">×</button>
+            </div>
+
+            <div class="space-y-2">
+              <button data-gen-weeks="1" class="w-full text-left px-3.5 py-2.5 rounded-lg border text-xs ${state.genWeekCount === 1 ? 'border-indigo-600 bg-indigo-50 font-semibold' : 'border-slate-200'}">
+                <div>1 semana</div>
+                <div class="text-[11px] font-normal text-slate-500">Solo ${esc(weekLabel)}</div>
+              </button>
+              <button data-gen-weeks="2" class="w-full text-left px-3.5 py-2.5 rounded-lg border text-xs ${state.genWeekCount === 2 ? 'border-indigo-600 bg-indigo-50 font-semibold' : 'border-slate-200'}">
+                <div>2 semanas (con rotación)</div>
+                <div class="text-[11px] font-normal text-slate-500">${esc(weekLabel)} y ${esc(formatWeekLabel(addDays(state.weekStart, 7)))}</div>
+              </button>
+              <button data-gen-weeks="3" class="w-full text-left px-3.5 py-2.5 rounded-lg border text-xs ${state.genWeekCount === 3 ? 'border-indigo-600 bg-indigo-50 font-semibold' : 'border-slate-200'}">
+                <div>3 semanas (con rotación)</div>
+                <div class="text-[11px] font-normal text-slate-500">${esc(weekLabel)}, ${esc(formatWeekLabel(addDays(state.weekStart, 7)))} y ${esc(formatWeekLabel(addDays(state.weekStart, 14)))}</div>
+              </button>
+            </div>
+
+            <div class="space-y-1.5">
+              <label class="block text-xs font-medium text-slate-700">Tipo de rotación</label>
+              <select id="gen-rot-mode" class="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs">
+                <option value="fixed_shift_rest_rot" ${state.genRotationMode === 'fixed_shift_rest_rot' ? 'selected' : ''}>Rotar turno cada semana (mismo turno toda la semana) + rotar descansos (L-M, M-X, J-V)</option>
+                <option value="equitative" ${state.genRotationMode === 'equitative' ? 'selected' : ''}>Reparto equitativo diario rotando prioridad</option>
+              </select>
+            </div>
+
+            <div class="space-y-1.5">
+              <label class="block text-xs font-medium text-slate-700">Criterios (opcional)</label>
+              <textarea id="gen-criteria-input" rows="2" placeholder="Ej.: Rafa, Paco y Juan rotan turno cada semana y descansan L-M, M-X, J-V..." class="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs">${esc(state.genCriteria)}</textarea>
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-1">
+              <button id="btn-cancel-gen" class="px-3.5 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50">Cancelar</button>
+              <button id="btn-confirm-gen" class="px-4 py-2 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Generar ${state.genWeekCount} ${state.genWeekCount === 1 ? 'semana' : 'semanas'}</button>
+            </div>
+          </div>
+        </div>
+      ` : '';
+
       root.innerHTML = `
         <header class="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
           <span class="text-lg font-bold font-display text-slate-900 whitespace-nowrap">TurnosPro</span>
@@ -648,7 +779,7 @@
             <button id="btn-logout" class="px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap">Salir</button>
           </div>
         </header>
-        <main class="max-w-7xl mx-auto p-6">${mainHtml}</main>`;
+        <main class="max-w-7xl mx-auto p-6">${mainHtml}</main>${genModalHtml}`;
 
       root.querySelectorAll('[data-tab]').forEach(btn => {
         btn.onclick = () => { state.tab = btn.getAttribute('data-tab'); render(); };
@@ -719,11 +850,28 @@
         pdfDoc.save('planning-' + state.weekStart + '.pdf');
       };
 
-      document.getElementById('btn-gen').onclick = async () => {
+      document.getElementById('btn-gen').onclick = () => {
         if (!activeTeam) return;
-        const list = generateSmartScheduleLocal(activeTeam.id);
-        if (list.length > 0) await saveGeneratedWeek(activeTeam.id, list);
+        state.showGenModal = true;
+        render();
       };
+
+      if (state.showGenModal) {
+        document.getElementById('gen-modal-backdrop').onclick = (e) => {
+          if (e.target.id === 'gen-modal-backdrop') { state.showGenModal = false; render(); }
+        };
+        document.getElementById('btn-close-gen').onclick = () => { state.showGenModal = false; render(); };
+        document.getElementById('btn-cancel-gen').onclick = () => { state.showGenModal = false; render(); };
+        root.querySelectorAll('[data-gen-weeks]').forEach(b => {
+          b.onclick = () => { state.genWeekCount = Number(b.getAttribute('data-gen-weeks')); render(); };
+        });
+        document.getElementById('gen-rot-mode').onchange = (e) => { state.genRotationMode = e.target.value; };
+        document.getElementById('gen-criteria-input').oninput = (e) => { state.genCriteria = e.target.value; };
+        document.getElementById('btn-confirm-gen').onclick = async () => {
+          if (!activeTeam) return;
+          await generateAndSaveMultiWeek(activeTeam.id, state.genWeekCount, state.genRotationMode, state.genCriteria);
+        };
+      }
 
       if (state.tab === 'cuadrante') {
         root.querySelectorAll('[data-offset-week-team]').forEach(b => {
