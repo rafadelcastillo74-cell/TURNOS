@@ -2139,7 +2139,7 @@
                   const wShifts = applyOverrides(baseActiveShifts, sched?.shiftOverrides);
                   const wShiftMap = new Map(wShifts.map(s => [s.id, s]));
                   row.dates.forEach(d => {
-                    if (!d.inMonth) return;
+                    const mShort = MONTHS[parseIsoDate(d.iso).getMonth()] || '';
                     monthDays.push({
                       weekStart: row.weekStart,
                       weekId: row.weekId,
@@ -2149,6 +2149,8 @@
                       iso: d.iso,
                       shortDay: DAYS[d.dayIndex].short.slice(0, 2),
                       fullDay: DAYS[d.dayIndex].full,
+                      monthShort: mShort,
+                      inMonth: d.inMonth,
                       isWeekend: d.dayIndex === 5 || d.dayIndex === 6,
                       isWeekStartBoundary: d.dayIndex === 0 && monthDays.length > 0,
                       shiftMap: wShiftMap
@@ -2230,9 +2232,10 @@
                                 <tr class="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
                                   <th class="sticky left-0 z-20 bg-slate-50 w-44 min-w-[165px] text-left px-3 py-2.5 border-r border-slate-200">Persona</th>
                                   ${monthDays.map(d => `
-                                    <th title="${esc(d.fullDay)} ${d.dayNumber}" class="px-1 py-2 text-center border-r border-slate-200 min-w-[30px] ${d.isWeekStartBoundary ? 'border-l-2 border-l-slate-300' : ''} ${d.isWeekend ? 'bg-slate-100/90 text-slate-700' : ''}">
+                                    <th title="${esc(d.fullDay)} ${d.dayNumber} ${esc(d.monthShort)}${!d.inMonth ? ' (otro mes)' : ''}" class="px-1 py-2 text-center border-r border-slate-200 min-w-[30px] ${d.isWeekStartBoundary ? 'border-l-2 border-l-slate-300' : ''} ${!d.inMonth ? 'bg-slate-100/75 text-slate-400' : d.isWeekend ? 'bg-slate-100/90 text-slate-700' : ''}">
                                       <div class="text-[10px] font-normal text-slate-400">${esc(d.shortDay)}</div>
-                                      <div class="font-mono-tabular font-bold text-slate-800">${d.dayNumber}</div>
+                                      <div class="font-mono-tabular font-bold ${d.inMonth ? 'text-slate-800' : 'text-slate-400'}">${d.dayNumber}</div>
+                                      ${!d.inMonth ? '<div class="text-[8px] font-normal text-slate-400 leading-none mt-0.5">' + esc(d.monthShort) + '</div>' : ''}
                                     </th>
                                   `).join('')}
                                   <th class="w-14 px-2 py-2.5 text-center border-r border-slate-200 text-slate-600">Trab.</th>
@@ -2260,7 +2263,7 @@
                                       }
                                     });
                                     return `
-                                      <td data-month-cell="${esc(team.id)}::${esc(member.id)}::${esc(d.weekStart)}::${esc(d.weekId)}::${esc(d.weekLabel)}::${d.dayIndex}::${d.dayNumber}::${esc(d.fullDay)}" class="p-0.5 border-r border-slate-200 text-center align-middle cursor-pointer hover:bg-indigo-50/50 ${d.isWeekStartBoundary ? 'border-l-2 border-l-slate-300' : ''} ${d.isWeekend ? 'bg-slate-50/70' : ''}">
+                                      <td data-month-cell="${esc(team.id)}::${esc(member.id)}::${esc(d.weekStart)}::${esc(d.weekId)}::${esc(d.weekLabel)}::${d.dayIndex}::${d.dayNumber}::${esc(d.fullDay)}::${esc(d.monthShort)}" class="p-0.5 border-r border-slate-200 text-center align-middle cursor-pointer hover:bg-indigo-50/50 ${d.isWeekStartBoundary ? 'border-l-2 border-l-slate-300' : ''} ${!d.inMonth ? 'bg-slate-100/60' : d.isWeekend ? 'bg-slate-50/70' : ''}">
                                         ${cellEntries.length === 0 ? `
                                           <div class="h-7 flex items-center justify-center text-[11px] ${monthShiftSelId && monthShiftSelId !== '__ERASER__' ? 'text-indigo-400' : 'text-slate-300'}">${monthShiftSelId && monthShiftSelId !== '__ERASER__' ? '+' : '·'}</div>
                                         ` : `
@@ -2753,7 +2756,7 @@
                 <div class="flex items-center justify-between">
                   <div>
                     <div class="text-sm font-bold text-slate-900">${esc(mMember.name)}</div>
-                    <div class="text-xs text-slate-500">${esc(mp.fullDay)} ${mp.dayNumber} · ${esc(monthLabel)}</div>
+                    <div class="text-xs text-slate-500">${esc(mp.fullDay)} ${mp.dayNumber} ${esc(mp.monthShort || '')} · ${esc(monthLabel)}</div>
                   </div>
                   <button id="btn-close-month-picker" class="px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 rounded">Cerrar</button>
                 </div>
@@ -3174,11 +3177,11 @@
               const sMap = new Map(wShifts.map(s => [s.id, s]));
               const wEntries = teamMonth[row.weekId] || [];
               row.dates.forEach(d => {
-                if (!d.inMonth) return;
                 mDays.push({
                   dayIndex: d.dayIndex,
                   dayNumber: d.dayNumber,
                   shortDay: DAYS[d.dayIndex].short.slice(0, 2),
+                  inMonth: d.inMonth,
                   shiftMap: sMap,
                   entries: wEntries
                 });
@@ -3236,17 +3239,23 @@
             colStyles[dCount + 1] = { cellWidth: totW, halign: 'center', fontStyle: 'bold', fillColor: [248, 250, 252] };
             colStyles[dCount + 2] = { cellWidth: nW, halign: 'center', fontStyle: 'bold', fillColor: [248, 250, 252] };
 
+            const densePdf = members.length >= 16 || dCount >= 35;
             pdfDoc.autoTable({
               startY: tableStartY, head, body, theme: 'grid', tableWidth: 277,
               margin: { left: 10, right: 10, bottom: 11 }, rowPageBreak: 'avoid',
-              styles: { fontSize: members.length >= 16 ? 6 : 6.6, cellPadding: members.length >= 16 ? 0.75 : 1.15, valign: 'middle', halign: 'center' },
-              headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 6.2, cellPadding: 0.9 },
+              styles: { fontSize: densePdf ? 5.6 : 6.4, cellPadding: densePdf ? 0.65 : 1.05, valign: 'middle', halign: 'center' },
+              headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: dCount >= 35 ? 5.6 : 6.2, cellPadding: 0.8 },
               columnStyles: colStyles,
               didParseCell: (data) => {
                 if (data.section === 'head' && data.column.index === 0) data.cell.styles.halign = 'left';
                 if (data.section === 'head' && data.column.index >= 1 && data.column.index <= dCount) {
                   const md = mDays[data.column.index - 1];
-                  if (md && (md.dayIndex === 5 || md.dayIndex === 6)) data.cell.styles.fillColor = [226, 232, 240];
+                  if (md && !md.inMonth) {
+                    data.cell.styles.fillColor = [241, 245, 249];
+                    data.cell.styles.textColor = [148, 163, 184];
+                  } else if (md && (md.dayIndex === 5 || md.dayIndex === 6)) {
+                    data.cell.styles.fillColor = [226, 232, 240];
+                  }
                 }
                 if (data.section === 'body' && data.column.index >= 1 && data.column.index <= dCount) {
                   const sh = cellShiftRefs[data.row.index]?.[data.column.index - 1];
@@ -3257,7 +3266,8 @@
                     data.cell.styles.fontStyle = 'bold';
                   } else {
                     const md = mDays[data.column.index - 1];
-                    if (md && (md.dayIndex === 5 || md.dayIndex === 6)) data.cell.styles.fillColor = [248, 250, 252];
+                    if (md && !md.inMonth) data.cell.styles.fillColor = [241, 245, 249];
+                    else if (md && (md.dayIndex === 5 || md.dayIndex === 6)) data.cell.styles.fillColor = [248, 250, 252];
                   }
                 }
               }
@@ -3613,7 +3623,7 @@
         root.querySelectorAll('[data-month-cell]').forEach(td => {
           td.onclick = async (e) => {
             if (e.target.closest('[data-del-month-eid]')) return;
-            const [tId, mId, wStart, wId, wLabel, dIdxStr, dNumStr, fullDay] = td.getAttribute('data-month-cell').split('::');
+            const [tId, mId, wStart, wId, wLabel, dIdxStr, dNumStr, fullDay, monthShort] = td.getAttribute('data-month-cell').split('::');
             const dIdx = Number(dIdxStr);
             const member = state.workspaces[tId]?.teamMembers.find(m => m.id === mId);
             if (!member) return;
@@ -3627,7 +3637,7 @@
             } else {
               state.monthPicker = {
                 teamId: tId, memberId: mId, weekStart: wStart, weekId: wId,
-                weekLabel: wLabel, dayIndex: dIdx, dayNumber: Number(dNumStr), fullDay
+                weekLabel: wLabel, dayIndex: dIdx, dayNumber: Number(dNumStr), fullDay, monthShort
               };
               render();
             }
