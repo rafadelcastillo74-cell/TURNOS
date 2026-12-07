@@ -42,6 +42,8 @@
 };
     const STORAGE_KEY = 'turnospro_firebase_cfg_v1';
     const DEFAULT_TEAM_ID = 'default';
+    const SHARED_APP_URL = 'https://ais-pre-2q7sefkvhwag3mqphbrbqz-545749267155.europe-west2.run.app';
+    const DEFAULT_AI_API_URL = SHARED_APP_URL + '/api/generate-schedule';
 
     function loadFirebaseConfig() {
       try {
@@ -337,7 +339,9 @@
       statusMessage: '',
       authError: '',
       weekZoom: null,
-      monthZoom: null
+      monthZoom: null,
+      aiByTeam: {},
+      aiWeeksModalTeamId: null
     };
 
     function clampZoom(z) {
@@ -772,6 +776,360 @@
       await setDoc(teamSubDoc(state.user.uid, teamId, 'shiftTypes', id), {
         ...shiftFields, createdAt: serverTimestamp(), updatedAt: serverTimestamp()
       });
+    }
+
+    function getAiState(teamId, defaultInstructions = '') {
+      if (!state.aiByTeam[teamId]) {
+        state.aiByTeam[teamId] = {
+          expanded: true,
+          instructions: defaultInstructions || '',
+          syncedWeekStart: state.weekStart,
+          questions: [],
+          answers: {},
+          chatHistory: [],
+          chatInput: '',
+          warnings: [],
+          loadingMode: null,
+          generateProgress: null,
+          multiWeekResultMsg: null,
+          errorMsg: null,
+          selectedWeekCount: 1
+        };
+      }
+      const ai = state.aiByTeam[teamId];
+      if (ai.syncedWeekStart !== state.weekStart) {
+        ai.instructions = defaultInstructions || '';
+        ai.syncedWeekStart = state.weekStart;
+        ai.multiWeekResultMsg = null;
+        ai.warnings = [];
+        ai.errorMsg = null;
+      }
+      return ai;
+    }
+
+    function getAiEndpoint() {
+      const h = window.location.hostname;
+      if (h === 'localhost' || h === '127.0.0.1' || h.endsWith('.run.app')) {
+        return '/api/generate-schedule';
+      }
+      return DEFAULT_AI_API_URL;
+    }
+
+    async function callAiScheduleApi(payload) {
+      const endpoint = getAiEndpoint();
+      let res;
+      try {
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch {
+        throw new Error('No se pudo conectar con el servidor de IA desde este navegador. Si el acceso externo está restringido, abre también la app directamente en ' + SHARED_APP_URL);
+      }
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+      if (!data || typeof data !== 'object') {
+        throw new Error('El servidor devolvió una respuesta no válida para la IA desde este dominio. Prueba a abrir la app directamente en ' + SHARED_APP_URL);
+      }
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudo completar la petición a la IA.');
+      }
+      return data;
+    }
+
+    async function loadPreviousWeeksForAi(teamId, targetWeekStart) {
+      if (!state.user) return [];
+      const uid = state.user.uid;
+      const ws = state.workspaces[teamId];
+      if (!ws) return [];
+      const shiftNameMap = new Map((ws.shiftTypes || []).map(s => [s.id, s.name]));
+      const priorSchedules = (ws.schedules || [])
+        .filter(s => s.weekStart < targetWeekStart)
+        .sort((a, b) => String(b.weekStart).localeCompare(String(a.weekStart)))
+        .slice(0, 3);
+      const currentWId = weekIdFromMonday(state.weekStart);
+
+      const loaded = await Promise.all(priorSchedules.map(async (sched) => {
+        let ents = sched.id === currentWId
+          ? (ws.entries || [])
+          : (state.monthEntries[teamId]?.[sched.id]);
+        if (!ents) {
+          const snap = await getDocs(query(entriesCol(uid, teamId, sched.id), where('ownerId', '==', uid), limit(250)));
+          ents = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          if (!state.monthEntries[teamId]) state.monthEntries[teamId] = {};
+          state.monthEntries[teamId][sched.id] = ents;
+        }
+        return {
+          weekStart: sched.weekStart,
+          label: sched.label,
+          instructions: sched.instructions || '',
+          entries: ents.map(e => ({
+            dayIndex: e.dayIndex,
+            dayKey: DAYS[e.dayIndex]?.key || 'lun',
+            shiftName: shiftNameMap.get(e.shiftTypeId) || e.shiftTypeId,
+            memberName: e.memberName
+          }))
+        };
+      }));
+      return loaded.reverse();
+    }
+
+    async function saveGeneratedWeekSchedule(teamId, targetWeekStart, result) {
+      if (!state.user) return;
+      const uid = state.user.uid;
+      const safeWeekId = sanitizeId(weekIdFromMonday(targetWeekStart));
+      const scheduleRef = teamSubDoc(uid, teamId, 'weeklySchedules', safeWeekId);
+      const existingSnap = await getDoc(scheduleRef);
+      const existingEntriesSnap = await getDocs(query(entriesCol(uid, teamId, safeWeekId), where('ownerId', '==', uid), limit(250)));
+
+      const cleanLabel = String(formatWeekLabel(targetWeekStart) || targetWeekStart).slice(0, 80);
+      const cleanInstructions = String(result.instructions || '').slice(0, 1000);
+      const cleanSummary = String(result.summary || '').slice(0, 600);
+      const batch = writeBatch(db);
+
+      if (existingSnap.exists()) {
+        batch.update(scheduleRef, {
+          label: cleanLabel,
+          instructions: cleanInstructions,
+          summary: cleanSummary,
+          updatedAt: serverTimestamp()
+        });
+      } else {
+        batch.set(scheduleRef, {
+          ownerId: uid,
+          weekStart: targetWeekStart,
+          label: cleanLabel,
+          instructions: cleanInstructions,
+          summary: cleanSummary,
+          status: 'draft',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      }
+
+      existingEntriesSnap.docs.forEach(d => batch.delete(d.ref));
+
+      const createdEntries = [];
+      const baseTs = Date.now();
+      (result.assignments || []).forEach((a, idx) => {
+        const entryId = sanitizeId('e_' + baseTs + '_' + idx);
+        const dayIndex = Math.max(0, Math.min(6, Math.round(Number(a.dayIndex) || 0)));
+        const payload = {
+          ownerId: uid,
+          weekId: safeWeekId,
+          dayIndex,
+          shiftTypeId: sanitizeId(a.shiftTypeId),
+          memberId: sanitizeId(a.memberId),
+          memberName: String(a.memberName || 'Trabajador').slice(0, 80),
+          note: String(a.note || '').slice(0, 160)
+        };
+        batch.set(entryDoc(uid, teamId, safeWeekId, entryId), {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        createdEntries.push({ id: entryId, ...payload });
+      });
+
+      await batch.commit();
+
+      const ws = state.workspaces[teamId];
+      if (ws) {
+        const prevSched = ws.schedules.find(s => s.id === safeWeekId);
+        const nextSched = {
+          id: safeWeekId,
+          ownerId: uid,
+          weekStart: targetWeekStart,
+          label: cleanLabel,
+          instructions: cleanInstructions,
+          summary: cleanSummary,
+          status: existingSnap.exists() && existingSnap.data().status === 'published' ? 'published' : 'draft',
+          ...(prevSched?.shiftOverrides ? { shiftOverrides: prevSched.shiftOverrides } : {})
+        };
+        ws.schedules = [nextSched, ...ws.schedules.filter(s => s.id !== safeWeekId)]
+          .sort((a, b) => String(b.weekStart).localeCompare(String(a.weekStart)));
+        if (safeWeekId === weekIdFromMonday(state.weekStart)) {
+          ws.entries = createdEntries;
+        }
+      }
+      if (!state.monthEntries[teamId]) state.monthEntries[teamId] = {};
+      state.monthEntries[teamId][safeWeekId] = createdEntries;
+    }
+
+    async function runAskCriteria(teamId) {
+      const ws = state.workspaces[teamId];
+      if (!ws) return;
+      const weekLabelCur = formatWeekLabel(state.weekStart);
+      const weekIdCur = weekIdFromMonday(state.weekStart);
+      const schedCur = ws.schedules.find(s => s.id === weekIdCur);
+      const ai = getAiState(teamId, schedCur?.instructions || '');
+      if (ai.loadingMode) return;
+      ai.errorMsg = null;
+      ai.loadingMode = 'criteria';
+      render();
+      try {
+        const previousWeeks = await loadPreviousWeeksForAi(teamId, state.weekStart);
+        const effShifts = applyOverrides((ws.shiftTypes || []).filter(s => s.active), schedCur?.shiftOverrides);
+        const data = await callAiScheduleApi({
+          mode: 'ask_criteria',
+          weekStart: state.weekStart,
+          weekLabel: weekLabelCur,
+          shiftTypes: effShifts,
+          teamMembers: ws.teamMembers || [],
+          instructions: ai.instructions,
+          chatHistory: ai.chatHistory,
+          previousWeeks
+        });
+        if (data.summary) {
+          ai.chatHistory = [...ai.chatHistory, { role: 'assistant', text: data.summary }];
+        }
+        ai.questions = Array.isArray(data.questions) ? data.questions : [];
+        ai.answers = {};
+      } catch (err) {
+        ai.errorMsg = err instanceof Error ? err.message : 'Error consultando criterios.';
+      } finally {
+        ai.loadingMode = null;
+        render();
+      }
+    }
+
+    async function runSendChat(teamId) {
+      const ws = state.workspaces[teamId];
+      if (!ws) return;
+      const weekLabelCur = formatWeekLabel(state.weekStart);
+      const weekIdCur = weekIdFromMonday(state.weekStart);
+      const schedCur = ws.schedules.find(s => s.id === weekIdCur);
+      const ai = getAiState(teamId, schedCur?.instructions || '');
+      const text = String(ai.chatInput || '').trim();
+      if (!text || ai.loadingMode) return;
+      ai.errorMsg = null;
+      ai.chatHistory = [...ai.chatHistory, { role: 'user', text }];
+      ai.chatInput = '';
+      ai.loadingMode = 'chat';
+      render();
+      try {
+        const previousWeeks = await loadPreviousWeeksForAi(teamId, state.weekStart);
+        const effShifts = applyOverrides((ws.shiftTypes || []).filter(s => s.active), schedCur?.shiftOverrides);
+        const data = await callAiScheduleApi({
+          mode: 'chat',
+          weekStart: state.weekStart,
+          weekLabel: weekLabelCur,
+          shiftTypes: effShifts,
+          teamMembers: ws.teamMembers || [],
+          instructions: ai.instructions,
+          chatHistory: ai.chatHistory,
+          previousWeeks
+        });
+        if (data.reply) {
+          ai.chatHistory = [...ai.chatHistory, { role: 'assistant', text: data.reply }];
+        }
+        if (typeof data.refinedCriteria === 'string' && data.refinedCriteria.trim()) {
+          ai.instructions = data.refinedCriteria.trim().slice(0, 1000);
+        }
+      } catch (err) {
+        ai.errorMsg = err instanceof Error ? err.message : 'Error conversando con el asistente.';
+      } finally {
+        ai.loadingMode = null;
+        render();
+      }
+    }
+
+    async function runGenerateWeeks(teamId, weekCount) {
+      const ws = state.workspaces[teamId];
+      if (!ws) return;
+      const weekIdCur = weekIdFromMonday(state.weekStart);
+      const schedCur = ws.schedules.find(s => s.id === weekIdCur);
+      const ai = getAiState(teamId, schedCur?.instructions || '');
+      if (ai.loadingMode) return;
+      state.aiWeeksModalTeamId = null;
+      ai.errorMsg = null;
+      ai.warnings = [];
+      ai.multiWeekResultMsg = null;
+      ai.loadingMode = 'generate';
+      ai.generateProgress = 'Preparando contexto...';
+      render();
+
+      try {
+        const basePreviousWeeks = await loadPreviousWeeksForAi(teamId, state.weekStart);
+        const runningPreviousWeeks = [...basePreviousWeeks];
+        const answeredCriteria = (ai.questions || [])
+          .filter(q => String(ai.answers[q.id] || '').trim().length > 0)
+          .map(q => ({ question: q.question, answer: String(ai.answers[q.id]).trim() }));
+
+        const allWarnings = [];
+        const generatedLabels = [];
+
+        for (let i = 0; i < weekCount; i++) {
+          const targetStart = addDays(state.weekStart, i * 7);
+          const targetLabel = formatWeekLabel(targetStart);
+          ai.generateProgress = weekCount === 1
+            ? 'Generando cuadrante...'
+            : 'Generando semana ' + (i + 1) + ' de ' + weekCount + ' (' + targetLabel + ')...';
+          render();
+
+          const targetWeekId = weekIdFromMonday(targetStart);
+          const targetSched = ws.schedules.find(s => s.id === targetWeekId);
+          const targetShifts = applyOverrides((ws.shiftTypes || []).filter(s => s.active), targetSched?.shiftOverrides);
+          const shiftNameMap = new Map(targetShifts.map(s => [s.id, s.name]));
+
+          const data = await callAiScheduleApi({
+            mode: 'generate',
+            weekStart: targetStart,
+            weekLabel: targetLabel,
+            shiftTypes: targetShifts,
+            teamMembers: ws.teamMembers || [],
+            instructions: ai.instructions,
+            answeredCriteria,
+            chatHistory: ai.chatHistory,
+            previousWeeks: runningPreviousWeeks.slice(-3),
+            rotationStep: i + 1,
+            totalWeeksToGenerate: weekCount
+          });
+
+          const assignments = Array.isArray(data.assignments) ? data.assignments : [];
+          if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+            for (const w of data.warnings) {
+              allWarnings.push(weekCount > 1 ? '[' + targetLabel + '] ' + w : w);
+            }
+          }
+
+          await saveGeneratedWeekSchedule(teamId, targetStart, {
+            instructions: ai.instructions,
+            summary: data.summary || 'Cuadrante generado correctamente.',
+            assignments
+          });
+
+          generatedLabels.push(targetLabel);
+          runningPreviousWeeks.push({
+            weekStart: targetStart,
+            label: targetLabel,
+            instructions: ai.instructions,
+            entries: assignments.map(a => ({
+              dayIndex: a.dayIndex,
+              dayKey: DAYS[a.dayIndex]?.key || 'lun',
+              shiftName: shiftNameMap.get(a.shiftTypeId) || a.shiftTypeId,
+              memberName: a.memberName
+            }))
+          });
+        }
+
+        if (allWarnings.length > 0) ai.warnings = allWarnings;
+        if (weekCount > 1) {
+          ai.multiWeekResultMsg = 'Se han generado y rotado ' + weekCount + ' semanas consecutivas: ' + generatedLabels.join(' · ') + '. Puedes cambiar de semana arriba para revisar o imprimir cada una.';
+        }
+      } catch (err) {
+        ai.errorMsg = err instanceof Error ? err.message : 'Error generando el cuadrante.';
+      } finally {
+        ai.loadingMode = null;
+        ai.generateProgress = null;
+        render();
+      }
     }
 
     function attachDragHandlers() {
@@ -1352,6 +1710,118 @@
               const workShifts = effectiveShifts.filter(s => !isAbsenceShift(s));
               const absenceShifts = effectiveShifts.filter(s => isAbsenceShift(s));
               const shiftMap = new Map(effectiveShifts.map(s => [s.id, s]));
+              const prevSched = ws.schedules
+                .filter(s => s.weekStart < state.weekStart && String(s.instructions || '').trim().length > 0)
+                .sort((a, b) => String(b.weekStart).localeCompare(String(a.weekStart)))[0];
+              const ai = getAiState(team.id, sched?.instructions || '');
+
+              const aiPanelHtml = `
+                <div class="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div class="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-slate-100">
+                    <div>
+                      <h3 class="text-sm font-semibold text-slate-900">Asistente IA de criterios y rotaciones · ${esc(team.name)}</h3>
+                      <p class="text-xs text-slate-500">Describe con tus palabras cómo quieres rotar turnos o descansos y genera 1, 2 o 3 semanas rotativas seguidas</p>
+                    </div>
+                    <button data-ai-toggle="${esc(team.id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 shrink-0">${ai.expanded ? 'Ocultar ▲' : 'Mostrar ▼'}</button>
+                  </div>
+                  ${ai.expanded ? `
+                    <div class="p-4 sm:p-5 space-y-4">
+                      ${activeMembers.length === 0 ? `
+                        <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                          Añade primero los nombres de las personas de este equipo (en el lateral o en la pestaña <strong>Equipo</strong>) para que la IA pueda organizar sus turnos.
+                        </div>
+                      ` : `
+                        <div class="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                          <span class="font-semibold text-slate-800">Nombres que usará la IA (${activeMembers.length}):</span> ${esc(activeMembers.map(m => m.name).join(', '))}
+                        </div>
+                      `}
+
+                      <div class="space-y-2">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <label class="block text-xs font-medium text-slate-700">Criterios y reglas guardadas para esta semana (${esc(weekLabel)})</label>
+                          ${!String(ai.instructions || '').trim() && prevSched?.instructions ? `
+                            <button type="button" data-ai-use-prev="${esc(team.id)}" class="text-xs font-medium text-indigo-600 hover:underline">Usar reglas de la semana anterior</button>
+                          ` : ''}
+                        </div>
+                        <textarea data-ai-instructions="${esc(team.id)}" rows="2" maxlength="1000" placeholder="Ej.: Rafa, Paco y Juan rotan cada semana de turno manteniendo el mismo turno toda la semana. Uno descansa lunes y martes, otro martes y miércoles, otro jueves y viernes y van rotando." class="w-full rounded-lg border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">${esc(ai.instructions)}</textarea>
+                      </div>
+
+                      <div class="border border-slate-200 rounded-xl bg-slate-50/50 p-4 space-y-3">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <span class="text-xs font-semibold text-slate-800">Conversación con la IA de turnos</span>
+                          <button type="button" data-ai-ask-criteria="${esc(team.id)}" ${ai.loadingMode ? 'disabled' : ''} class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0">
+                            ${ai.loadingMode === 'criteria' ? 'Analizando equipo...' : 'Pedir que me pregunte criterios'}
+                          </button>
+                        </div>
+
+                        ${ai.chatHistory.length > 0 ? `
+                          <div class="space-y-2 max-h-60 overflow-y-auto pr-1">
+                            ${ai.chatHistory.map(msg => `
+                              <div class="rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ${msg.role === 'user' ? 'bg-indigo-600 text-white ml-8' : 'bg-white border border-slate-200 text-slate-800 mr-8'}">
+                                <div class="font-semibold mb-0.5 text-[11px] opacity-80">${msg.role === 'user' ? 'Tú' : 'Asistente de turnos'}</div>
+                                <div class="whitespace-pre-wrap">${esc(msg.text)}</div>
+                              </div>
+                            `).join('')}
+                          </div>
+                        ` : ''}
+
+                        <form data-ai-chat-form="${esc(team.id)}" class="flex items-center gap-2">
+                          <input data-ai-chat-input="${esc(team.id)}" type="text" value="${esc(ai.chatInput)}" placeholder="Dile a la IA qué quieres hacer (ej.: Rafa, Paco y Juan rotan turno y descansos L-M, M-X, J-V)..." class="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                          <button type="submit" data-ai-chat-send="${esc(team.id)}" ${ai.loadingMode || !String(ai.chatInput || '').trim() ? 'disabled' : ''} class="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0">
+                            ${ai.loadingMode === 'chat' ? 'Pensando...' : 'Enviar'}
+                          </button>
+                        </form>
+                      </div>
+
+                      ${ai.questions.length > 0 ? `
+                        <div class="border border-slate-200 rounded-xl bg-slate-50/70 p-4 space-y-3">
+                          <div class="text-xs font-semibold text-slate-800">Preguntas rápidas de la IA para afinar esta semana</div>
+                          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            ${ai.questions.map(q => `
+                              <div class="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+                                <p class="text-xs font-semibold text-slate-900">${esc(q.question)}</p>
+                                <div class="flex flex-wrap gap-1.5">
+                                  ${(q.quickOptions || []).map(opt => {
+                                    const selected = ai.answers[q.id] === opt;
+                                    return `
+                                      <button type="button" data-ai-opt="${esc(team.id)}::${esc(q.id)}" data-opt-val="${esc(opt)}" class="px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${selected ? 'bg-indigo-600 border-indigo-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-indigo-300'}">${esc(opt)}</button>
+                                    `;
+                                  }).join('')}
+                                </div>
+                                <input type="text" data-ai-qinput="${esc(team.id)}::${esc(q.id)}" value="${esc(ai.answers[q.id] || '')}" placeholder="O escribe tu respuesta aquí..." class="w-full rounded-md border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500" />
+                              </div>
+                            `).join('')}
+                          </div>
+                        </div>
+                      ` : ''}
+
+                      <div class="flex flex-wrap items-center justify-between gap-3">
+                        <span class="text-xs text-slate-500">Al generar podrás elegir si crear 1, 2 o 3 semanas seguidas aplicando las rotaciones paso a paso.</span>
+                        <button type="button" data-ai-open-weeks-modal="${esc(team.id)}" ${ai.loadingMode || activeMembers.length === 0 ? 'disabled' : ''} class="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap shrink-0">
+                          ${ai.loadingMode === 'generate' ? esc(ai.generateProgress || 'Generando cuadrante...') : 'Organizar turnos con IA'}
+                        </button>
+                      </div>
+
+                      ${ai.errorMsg ? `
+                        <div class="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">${esc(ai.errorMsg)}</div>
+                      ` : ''}
+
+                      ${(ai.multiWeekResultMsg || sched?.summary || ai.warnings.length > 0) ? `
+                        <div class="space-y-2 pt-1">
+                          ${ai.multiWeekResultMsg ? '<div class="rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-950">' + esc(ai.multiWeekResultMsg) + '</div>' : ''}
+                          ${sched?.summary ? '<div class="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-950">' + esc(sched.summary) + '</div>' : ''}
+                          ${ai.warnings.length > 0 ? `
+                            <div class="rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 space-y-1">
+                              <div class="font-semibold">Observaciones de cobertura:</div>
+                              <ul class="list-disc list-inside space-y-0.5">${ai.warnings.map(w => '<li>' + esc(w) + '</li>').join('')}</ul>
+                            </div>
+                          ` : ''}
+                        </div>
+                      ` : ''}
+                    </div>
+                  ` : ''}
+                </div>
+              `;
 
               return `
                 <section class="space-y-3">
@@ -1369,6 +1839,7 @@
                       <button data-goto-tab="turnos" data-team-id="${esc(team.id)}" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50">Turnos</button>
                     </div>
                   </div>
+                  ${aiPanelHtml}
                   <div class="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-start">
                     <aside class="bg-white border border-slate-200 rounded-xl p-4 space-y-3 lg:sticky lg:top-4">
                       <div class="flex items-center justify-between">
@@ -1849,6 +2320,41 @@
           </div>`;
       }
 
+      let aiWeeksModalHtml = '';
+      if (state.aiWeeksModalTeamId) {
+        const mwTeam = state.teams.find(t => t.id === state.aiWeeksModalTeamId);
+        const mwAi = getAiState(state.aiWeeksModalTeamId);
+        const weekOpts = [
+          { count: 1, title: '1 semana', desc: 'Solo ' + weekLabel },
+          { count: 2, title: '2 semanas (con rotación)', desc: weekLabel + ' y ' + formatWeekLabel(addDays(state.weekStart, 7)) },
+          { count: 3, title: '3 semanas (con rotación)', desc: weekLabel + ', ' + formatWeekLabel(addDays(state.weekStart, 7)) + ' y ' + formatWeekLabel(addDays(state.weekStart, 14)) }
+        ];
+        aiWeeksModalHtml = `
+          <div id="ai-weeks-backdrop" class="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <h3 class="text-sm font-semibold text-slate-900">¿Para cuántas semanas quieres generar los turnos?</h3>
+                  <p class="text-xs text-slate-500">Empezando por <strong>${esc(weekLabel)}</strong>${mwTeam ? ' (' + esc(mwTeam.name) + ')' : ''}.</p>
+                </div>
+                <button id="btn-close-ai-weeks" class="px-2 py-1 text-xs text-slate-400 hover:bg-slate-100 rounded">Cerrar</button>
+              </div>
+              <div class="space-y-2">
+                ${weekOpts.map(opt => `
+                  <button type="button" data-ai-pick-weeks="${opt.count}" class="w-full text-left px-4 py-3 rounded-lg border transition-colors ${mwAi.selectedWeekCount === opt.count ? 'border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-600' : 'border-slate-200 hover:border-slate-300 bg-white'}">
+                    <div class="text-xs font-semibold text-slate-900">${esc(opt.title)}</div>
+                    <div class="text-[11px] text-slate-500 mt-0.5">${esc(opt.desc)}</div>
+                  </button>
+                `).join('')}
+              </div>
+              <div class="flex items-center justify-end gap-2 pt-2">
+                <button id="btn-cancel-ai-weeks" class="px-3.5 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50">Cancelar</button>
+                <button id="btn-run-ai-weeks" class="px-4 py-2 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Generar ${mwAi.selectedWeekCount} ${mwAi.selectedWeekCount === 1 ? 'semana' : 'semanas'}</button>
+              </div>
+            </div>
+          </div>`;
+      }
+
       root.innerHTML = `
         <header class="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
           <span class="text-lg font-bold font-display text-slate-900 whitespace-nowrap">TurnosPro</span>
@@ -1868,7 +2374,7 @@
             <button data-tab="${t}" class="capitalize px-3 py-1.5 rounded-md whitespace-nowrap ${state.tab === t ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'}">${t}</button>
           `).join('')}
         </nav>
-        <main class="max-w-7xl mx-auto p-3 sm:p-6">${state.authError ? '<div class="mb-4 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-800">' + esc(state.authError) + '</div>' : ''}${mainHtml}</main>${pickerModalHtml}${statsModalHtml}`;
+        <main class="max-w-7xl mx-auto p-3 sm:p-6">${state.authError ? '<div class="mb-4 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-800">' + esc(state.authError) + '</div>' : ''}${mainHtml}</main>${pickerModalHtml}${statsModalHtml}${aiWeeksModalHtml}`;
 
       root.querySelectorAll('[data-tab]').forEach(btn => {
         btn.onclick = () => { state.tab = btn.getAttribute('data-tab'); render(); };
@@ -2509,6 +3015,94 @@
             }
           };
         });
+        root.querySelectorAll('[data-ai-toggle]').forEach(b => {
+          b.onclick = () => {
+            const tId = b.getAttribute('data-ai-toggle');
+            const ai = getAiState(tId);
+            ai.expanded = !ai.expanded;
+            render();
+          };
+        });
+        root.querySelectorAll('[data-ai-use-prev]').forEach(b => {
+          b.onclick = () => {
+            const tId = b.getAttribute('data-ai-use-prev');
+            const ws = state.workspaces[tId];
+            const prev = (ws?.schedules || [])
+              .filter(s => s.weekStart < state.weekStart && String(s.instructions || '').trim().length > 0)
+              .sort((a, b2) => String(b2.weekStart).localeCompare(String(a.weekStart)))[0];
+            if (prev) {
+              getAiState(tId).instructions = prev.instructions;
+              render();
+            }
+          };
+        });
+        root.querySelectorAll('[data-ai-instructions]').forEach(ta => {
+          ta.oninput = () => {
+            const tId = ta.getAttribute('data-ai-instructions');
+            getAiState(tId).instructions = ta.value;
+          };
+        });
+        root.querySelectorAll('[data-ai-ask-criteria]').forEach(b => {
+          b.onclick = () => runAskCriteria(b.getAttribute('data-ai-ask-criteria'));
+        });
+        root.querySelectorAll('[data-ai-chat-input]').forEach(inp => {
+          inp.oninput = () => {
+            const tId = inp.getAttribute('data-ai-chat-input');
+            const ai = getAiState(tId);
+            ai.chatInput = inp.value;
+            const sendBtn = root.querySelector('[data-ai-chat-send="' + tId + '"]');
+            if (sendBtn) sendBtn.disabled = Boolean(ai.loadingMode) || !inp.value.trim();
+          };
+        });
+        root.querySelectorAll('[data-ai-chat-form]').forEach(form => {
+          form.onsubmit = (e) => {
+            e.preventDefault();
+            runSendChat(form.getAttribute('data-ai-chat-form'));
+          };
+        });
+        root.querySelectorAll('[data-ai-opt]').forEach(b => {
+          b.onclick = () => {
+            const [tId, qId] = b.getAttribute('data-ai-opt').split('::');
+            const optVal = b.getAttribute('data-opt-val');
+            const ai = getAiState(tId);
+            ai.answers[qId] = ai.answers[qId] === optVal ? '' : optVal;
+            render();
+          };
+        });
+        root.querySelectorAll('[data-ai-qinput]').forEach(inp => {
+          inp.oninput = () => {
+            const [tId, qId] = inp.getAttribute('data-ai-qinput').split('::');
+            getAiState(tId).answers[qId] = inp.value;
+          };
+        });
+        root.querySelectorAll('[data-ai-open-weeks-modal]').forEach(b => {
+          b.onclick = () => {
+            state.aiWeeksModalTeamId = b.getAttribute('data-ai-open-weeks-modal');
+            render();
+          };
+        });
+        const aiWBackdrop = document.getElementById('ai-weeks-backdrop');
+        if (aiWBackdrop) aiWBackdrop.onclick = (e) => { if (e.target === aiWBackdrop) { state.aiWeeksModalTeamId = null; render(); } };
+        const closeAiW = document.getElementById('btn-close-ai-weeks');
+        if (closeAiW) closeAiW.onclick = () => { state.aiWeeksModalTeamId = null; render(); };
+        const cancelAiW = document.getElementById('btn-cancel-ai-weeks');
+        if (cancelAiW) cancelAiW.onclick = () => { state.aiWeeksModalTeamId = null; render(); };
+        root.querySelectorAll('[data-ai-pick-weeks]').forEach(b => {
+          b.onclick = () => {
+            if (!state.aiWeeksModalTeamId) return;
+            getAiState(state.aiWeeksModalTeamId).selectedWeekCount = Number(b.getAttribute('data-ai-pick-weeks')) || 1;
+            render();
+          };
+        });
+        const runAiW = document.getElementById('btn-run-ai-weeks');
+        if (runAiW && state.aiWeeksModalTeamId) {
+          runAiW.onclick = () => {
+            const tId = state.aiWeeksModalTeamId;
+            const count = getAiState(tId).selectedWeekCount || 1;
+            runGenerateWeeks(tId, count);
+          };
+        }
+
         attachDragHandlers();
         attachZoomHandlers();
       } else if (state.tab === 'equipo' && activeTeam) {
