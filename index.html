@@ -341,7 +341,8 @@
       weekZoom: null,
       monthZoom: null,
       aiByTeam: {},
-      aiWeeksModalTeamId: null
+      aiWeeksModalTeamId: null,
+      clearModal: null
     };
 
     function clampZoom(z) {
@@ -713,6 +714,191 @@
       }
       render();
       await deleteDoc(entryDoc(uid, teamId, targetWeekId, entryId));
+    }
+
+    async function commitDeleteRefsInChunks(refs) {
+      for (let i = 0; i < refs.length; i += 400) {
+        const batch = writeBatch(db);
+        refs.slice(i, i + 400).forEach(r => batch.delete(r));
+        await batch.commit();
+      }
+    }
+
+    async function openClearModal(teamId, scope) {
+      if (!state.user) return;
+      const uid = state.user.uid;
+      const wId = weekIdFromMonday(state.weekStart);
+      if (scope === 'semana') {
+        const count = (state.workspaces[teamId]?.entries || []).length;
+        state.clearModal = {
+          teamId,
+          scope: 'semana',
+          entryCount: count,
+          loadingCount: false,
+          clearing: false,
+          confirmed: false,
+          errorMsg: null
+        };
+        render();
+        return;
+      }
+
+      state.clearModal = {
+        teamId,
+        scope: 'mes',
+        entryCount: 0,
+        loadingCount: true,
+        clearing: false,
+        confirmed: false,
+        errorMsg: null
+      };
+      render();
+      try {
+        const rows = getWeeksInMonth(state.monthYear.year, state.monthYear.month);
+        if (!state.monthEntries[teamId]) state.monthEntries[teamId] = {};
+        const missing = rows.map(r => r.weekId).filter(id => state.monthEntries[teamId][id] === undefined);
+        if (missing.length > 0) {
+          await Promise.all(missing.map(async (id) => {
+            const snap = await getDocs(query(entriesCol(uid, teamId, id), where('ownerId', '==', uid), limit(250)));
+            state.monthEntries[teamId][id] = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          }));
+        }
+        let count = 0;
+        rows.forEach(r => {
+          const inMonthSet = new Set(r.dates.filter(d => d.inMonth).map(d => d.dayIndex));
+          const list = state.monthEntries[teamId][r.weekId] || [];
+          count += list.filter(e => inMonthSet.has(e.dayIndex)).length;
+        });
+        if (state.clearModal && state.clearModal.teamId === teamId && state.clearModal.scope === 'mes') {
+          state.clearModal.entryCount = count;
+          state.clearModal.loadingCount = false;
+        }
+      } catch (err) {
+        if (state.clearModal) {
+          state.clearModal.loadingCount = false;
+          state.clearModal.errorMsg = err && err.message ? err.message : 'No se pudieron calcular los turnos del mes.';
+        }
+      }
+      render();
+    }
+
+    async function confirmClearModal() {
+      const cm = state.clearModal;
+      if (!state.user || !cm || cm.clearing || cm.loadingCount || !cm.confirmed || cm.entryCount === 0) return;
+      const uid = state.user.uid;
+      const teamId = cm.teamId;
+      const activeWId = weekIdFromMonday(state.weekStart);
+      cm.clearing = true;
+      cm.errorMsg = null;
+      render();
+
+      try {
+        const ws = state.workspaces[teamId];
+        if (cm.scope === 'semana') {
+          const safeWId = sanitizeId(activeWId);
+          const schedRef = teamSubDoc(uid, teamId, 'weeklySchedules', safeWId);
+          const [eSnap, sSnap] = await Promise.all([
+            getDocs(query(entriesCol(uid, teamId, safeWId), where('ownerId', '==', uid), limit(250))),
+            getDoc(schedRef)
+          ]);
+          const delRefs = eSnap.docs.map(d => d.ref);
+          let schedDeleted = false;
+          if (sSnap.exists()) {
+            const d = sSnap.data();
+            const hasInstr = typeof d.instructions === 'string' && d.instructions.trim().length > 0;
+            const hasOv = typeof d.shiftOverridesJson === 'string' && d.shiftOverridesJson.trim().length > 0;
+            if (!hasInstr && !hasOv) {
+              delRefs.push(schedRef);
+              schedDeleted = true;
+            }
+          }
+          await commitDeleteRefsInChunks(delRefs);
+          if (sSnap.exists() && !schedDeleted) {
+            await updateDoc(schedRef, { summary: '', updatedAt: serverTimestamp() });
+          }
+          if (ws) {
+            ws.entries = [];
+            ws.schedules = schedDeleted
+              ? ws.schedules.filter(s => s.id !== safeWId)
+              : ws.schedules.map(s => (s.id === safeWId ? { ...s, summary: '' } : s));
+          }
+          if (state.monthEntries[teamId]) state.monthEntries[teamId][safeWId] = [];
+          state.clearModal = null;
+          showStatus('Semana vaciada correctamente.');
+          return;
+        }
+
+        const rows = getWeeksInMonth(state.monthYear.year, state.monthYear.month);
+        const weekResults = await Promise.all(rows.map(async (r) => {
+          const safeWId = sanitizeId(r.weekId);
+          const schedRef = teamSubDoc(uid, teamId, 'weeklySchedules', safeWId);
+          const [eSnap, sSnap] = await Promise.all([
+            getDocs(query(entriesCol(uid, teamId, safeWId), where('ownerId', '==', uid), limit(250))),
+            getDoc(schedRef)
+          ]);
+          return {
+            safeWId,
+            inMonthSet: new Set(r.dates.filter(d => d.inMonth).map(d => d.dayIndex)),
+            schedRef,
+            docs: eSnap.docs,
+            sSnap
+          };
+        }));
+
+        const delRefs = [];
+        const deletedIdsByW = {};
+        const deletedSchedIds = new Set();
+        const clearedSummaryIds = new Set();
+        const summaryUpdateRefs = [];
+
+        weekResults.forEach(w => {
+          const toDel = w.docs.filter(d => w.inMonthSet.has(Number(d.data().dayIndex)));
+          if (toDel.length === 0) return;
+          deletedIdsByW[w.safeWId] = new Set(toDel.map(d => d.id));
+          toDel.forEach(d => delRefs.push(d.ref));
+          if (w.docs.length - toDel.length === 0 && w.sSnap.exists()) {
+            const d = w.sSnap.data();
+            const hasInstr = typeof d.instructions === 'string' && d.instructions.trim().length > 0;
+            const hasOv = typeof d.shiftOverridesJson === 'string' && d.shiftOverridesJson.trim().length > 0;
+            if (!hasInstr && !hasOv) {
+              delRefs.push(w.schedRef);
+              deletedSchedIds.add(w.safeWId);
+            } else {
+              summaryUpdateRefs.push(w.schedRef);
+              clearedSummaryIds.add(w.safeWId);
+            }
+          }
+        });
+
+        await commitDeleteRefsInChunks(delRefs);
+        for (let i = 0; i < summaryUpdateRefs.length; i += 400) {
+          const batch = writeBatch(db);
+          summaryUpdateRefs.slice(i, i + 400).forEach(r => batch.update(r, { summary: '', updatedAt: serverTimestamp() }));
+          await batch.commit();
+        }
+
+        if (!state.monthEntries[teamId]) state.monthEntries[teamId] = {};
+        Object.keys(deletedIdsByW).forEach(wIdKey => {
+          const delSet = deletedIdsByW[wIdKey];
+          state.monthEntries[teamId][wIdKey] = (state.monthEntries[teamId][wIdKey] || []).filter(e => !delSet.has(e.id));
+        });
+        if (ws) {
+          const activeDel = deletedIdsByW[activeWId];
+          if (activeDel) ws.entries = ws.entries.filter(e => !activeDel.has(e.id));
+          ws.schedules = ws.schedules
+            .filter(s => !deletedSchedIds.has(s.id))
+            .map(s => (clearedSummaryIds.has(s.id) ? { ...s, summary: '' } : s));
+        }
+
+        state.clearModal = null;
+        showStatus('Mes vaciado correctamente.');
+      } catch (err) {
+        if (state.clearModal) {
+          state.clearModal.clearing = false;
+          state.clearModal.errorMsg = err && err.message ? err.message : 'No se pudo vaciar el cuadrante.';
+        }
+        render();
+      }
     }
 
     async function quickAddMember(teamId, rawName) {
@@ -1980,8 +2166,9 @@
                         <h2 class="text-base font-bold text-slate-900">${esc(team.name)} · ${esc(monthLabel)}</h2>
                         <span class="text-xs text-slate-500">· ${activeMembers.length} personas</span>
                       </div>
-                      <div class="flex items-center gap-2 text-xs">
+                      <div class="flex flex-wrap items-center gap-2 text-xs">
                         <button data-open-team-stats="${esc(team.id)}" data-stats-period="mes" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50 font-medium text-slate-700">Conteo por persona</button>
+                        <button data-open-clear="${esc(team.id)}" data-clear-scope="mes" class="px-2.5 py-1 border border-rose-200 bg-rose-50/70 rounded-lg hover:bg-rose-100 font-medium text-rose-700">Vaciar mes</button>
                       </div>
                     </div>
 
@@ -2266,6 +2453,8 @@
                       <button data-offset-week-team="${esc(team.id)}" data-delta="1" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50">+1h esta semana</button>
                       <button data-goto-tab="equipo" data-team-id="${esc(team.id)}" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50">Personal</button>
                       <button data-goto-tab="turnos" data-team-id="${esc(team.id)}" class="px-2.5 py-1 border border-slate-200 rounded-lg hover:bg-slate-50">Turnos</button>
+                      <button data-open-clear="${esc(team.id)}" data-clear-scope="semana" class="px-2.5 py-1 border border-rose-200 bg-rose-50/70 rounded-lg hover:bg-rose-100 font-medium text-rose-700">Vaciar semana</button>
+                      <button data-open-clear="${esc(team.id)}" data-clear-scope="mes" class="px-2.5 py-1 border border-rose-200 bg-white rounded-lg hover:bg-rose-50 font-medium text-rose-700">Vaciar mes</button>
                     </div>
                   </div>
                   ${aiPanelHtml}
@@ -2784,6 +2973,46 @@
           </div>`;
       }
 
+      let clearModalHtml = '';
+      if (state.clearModal) {
+        const cm = state.clearModal;
+        const cTeam = state.teams.find(t => t.id === cm.teamId) || activeTeam;
+        const isMonth = cm.scope === 'mes';
+        const periodTxt = isMonth ? monthLabel : weekLabel;
+        const canSubmit = !cm.loadingCount && !cm.clearing && cm.entryCount > 0 && cm.confirmed;
+        clearModalHtml = `
+          <div id="clear-modal-backdrop" class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <h3 class="text-base font-bold text-slate-900">${isMonth ? 'Vaciar todo el mes' : 'Vaciar toda la semana'}</h3>
+                  <p class="text-xs text-slate-500 mt-0.5">${esc(cTeam?.name || 'Equipo')} · <strong class="text-slate-700">${esc(periodTxt)}</strong></p>
+                </div>
+                <button id="btn-close-clear-modal" ${cm.clearing ? 'disabled' : ''} class="px-2 py-1 text-xs text-slate-400 hover:bg-slate-100 rounded disabled:opacity-40">Cerrar</button>
+              </div>
+              <div class="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1.5">
+                ${cm.loadingCount
+                  ? '<div class="text-slate-600">Calculando los turnos asignados en este periodo...</div>'
+                  : cm.entryCount === 0
+                  ? '<div class="text-slate-600">No hay ningún turno o estado asignado en <strong>' + esc(periodTxt) + '</strong>.</div>'
+                  : '<div>Se eliminarán <strong class="text-rose-700 font-mono-tabular">' + cm.entryCount + ' ' + (cm.entryCount === 1 ? 'turno o estado asignado' : 'turnos y estados asignados') + '</strong> ' + (isMonth ? 'de todos los días de ' + esc(periodTxt) + '.' : 'de la semana ' + esc(periodTxt) + '.') + '</div><div class="text-[11px] text-slate-500">Las personas del equipo, los tipos de turnos y las reglas guardadas no se borrarán.</div>'
+                }
+              </div>
+              ${(!cm.loadingCount && cm.entryCount > 0) ? `
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border border-rose-200 bg-rose-50/50 cursor-pointer select-none">
+                  <input id="clear-confirm-checkbox" type="checkbox" ${cm.confirmed ? 'checked' : ''} ${cm.clearing ? 'disabled' : ''} class="mt-0.5 w-4 h-4 rounded border-rose-300 text-rose-600" />
+                  <span class="text-xs font-medium text-rose-950 leading-snug">Confirmo que quiero borrar ${isMonth ? 'todo el mes de ' + esc(periodTxt) : 'toda la semana (' + esc(periodTxt) + ')'} y sé que esta acción no se puede deshacer.</span>
+                </label>
+              ` : ''}
+              ${cm.errorMsg ? '<div class="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">' + esc(cm.errorMsg) + '</div>' : ''}
+              <div class="flex items-center justify-end gap-2 pt-1">
+                <button id="btn-cancel-clear-modal" ${cm.clearing ? 'disabled' : ''} class="px-3.5 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancelar</button>
+                <button id="btn-confirm-clear-modal" ${canSubmit ? '' : 'disabled'} class="px-4 py-2 text-xs font-medium rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40">${cm.clearing ? 'Vaciando...' : (isMonth ? 'Sí, vaciar todo el mes' : 'Sí, vaciar toda la semana')}</button>
+              </div>
+            </div>
+          </div>`;
+      }
+
       root.innerHTML = `
         <header class="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
           <span class="text-lg font-bold font-display text-slate-900 whitespace-nowrap">TurnosPro</span>
@@ -2803,7 +3032,7 @@
             <button data-tab="${t}" class="capitalize px-3 py-1.5 rounded-md whitespace-nowrap ${state.tab === t ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'}">${t}</button>
           `).join('')}
         </nav>
-        <main class="max-w-7xl mx-auto p-3 sm:p-6">${state.authError ? '<div class="mb-4 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-800">' + esc(state.authError) + '</div>' : ''}${mainHtml}</main>${pickerModalHtml}${statsModalHtml}${aiWeeksModalHtml}`;
+        <main class="max-w-7xl mx-auto p-3 sm:p-6">${state.authError ? '<div class="mb-4 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-800">' + esc(state.authError) + '</div>' : ''}${mainHtml}</main>${pickerModalHtml}${statsModalHtml}${aiWeeksModalHtml}${clearModalHtml}`;
 
       root.querySelectorAll('[data-tab]').forEach(btn => {
         btn.onclick = () => { state.tab = btn.getAttribute('data-tab'); render(); };
@@ -3332,6 +3561,31 @@
       });
 
       if (state.tab === 'cuadrante') {
+        root.querySelectorAll('[data-open-clear]').forEach(b => {
+          b.onclick = () => openClearModal(b.getAttribute('data-open-clear'), b.getAttribute('data-clear-scope'));
+        });
+        const cmBackdrop = document.getElementById('clear-modal-backdrop');
+        if (cmBackdrop) {
+          cmBackdrop.onclick = (e) => { if (e.target === cmBackdrop && !state.clearModal?.clearing) { state.clearModal = null; render(); } };
+        }
+        const closeCm = document.getElementById('btn-close-clear-modal');
+        if (closeCm) closeCm.onclick = () => { if (!state.clearModal?.clearing) { state.clearModal = null; render(); } };
+        const cancelCm = document.getElementById('btn-cancel-clear-modal');
+        if (cancelCm) cancelCm.onclick = () => { if (!state.clearModal?.clearing) { state.clearModal = null; render(); } };
+        const chkCm = document.getElementById('clear-confirm-checkbox');
+        if (chkCm) {
+          chkCm.onchange = (e) => {
+            if (!state.clearModal) return;
+            state.clearModal.confirmed = Boolean(e.target.checked);
+            const runCm = document.getElementById('btn-confirm-clear-modal');
+            if (runCm) {
+              runCm.disabled = !state.clearModal.confirmed || state.clearModal.clearing || state.clearModal.loadingCount || state.clearModal.entryCount === 0;
+            }
+          };
+        }
+        const runCmBtn = document.getElementById('btn-confirm-clear-modal');
+        if (runCmBtn) runCmBtn.onclick = () => confirmClearModal();
+
         root.querySelectorAll('[data-open-week]').forEach(b => {
           b.onclick = async () => {
             selectWeekAndSyncMonth(b.getAttribute('data-open-week'));
