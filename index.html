@@ -2147,10 +2147,10 @@
                       dayIndex: d.dayIndex,
                       dayNumber: d.dayNumber,
                       iso: d.iso,
-                      shortDay: DAYS[d.dayIndex].short.slice(0, 1),
+                      shortDay: DAYS[d.dayIndex].short.slice(0, 2),
                       fullDay: DAYS[d.dayIndex].full,
                       isWeekend: d.dayIndex === 5 || d.dayIndex === 6,
-                      isWeekStartBoundary: d.dayIndex === 0,
+                      isWeekStartBoundary: d.dayIndex === 0 && monthDays.length > 0,
                       shiftMap: wShiftMap
                     });
                   });
@@ -2230,7 +2230,7 @@
                                 <tr class="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
                                   <th class="sticky left-0 z-20 bg-slate-50 w-44 min-w-[165px] text-left px-3 py-2.5 border-r border-slate-200">Persona</th>
                                   ${monthDays.map(d => `
-                                    <th class="px-1 py-2 text-center border-r border-slate-200 min-w-[30px] ${d.isWeekStartBoundary ? 'border-l-2 border-l-slate-300' : ''} ${d.isWeekend ? 'bg-slate-100/90 text-slate-700' : ''}">
+                                    <th title="${esc(d.fullDay)} ${d.dayNumber}" class="px-1 py-2 text-center border-r border-slate-200 min-w-[30px] ${d.isWeekStartBoundary ? 'border-l-2 border-l-slate-300' : ''} ${d.isWeekend ? 'bg-slate-100/90 text-slate-700' : ''}">
                                       <div class="text-[10px] font-normal text-slate-400">${esc(d.shortDay)}</div>
                                       <div class="font-mono-tabular font-bold text-slate-800">${d.dayNumber}</div>
                                     </th>
@@ -3178,7 +3178,7 @@
                 mDays.push({
                   dayIndex: d.dayIndex,
                   dayNumber: d.dayNumber,
-                  shortDay: DAYS[d.dayIndex].short.slice(0, 1),
+                  shortDay: DAYS[d.dayIndex].short.slice(0, 2),
                   shiftMap: sMap,
                   entries: wEntries
                 });
